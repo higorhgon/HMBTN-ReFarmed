@@ -305,3 +305,20 @@ void sio_card_changed(int port) {
 void sio_machine(MachineAdd add) {
     add("sio", &s, sizeof s);
 }
+
+/* PERF8: called at the top of a turn of a game loop that only reads the SIO status at addr until a
+ * bit of mask is set, adding turn cycles a turn and running the events (EVCHK) when they are due.
+ * The status changes only in the events (the transfer's, sched) and the read has no effect of its
+ * own, so the turns that end before the next event read the same and do nothing else: they are
+ * skipped here, the cycles added as they would have been. The turn that reaches the event is run
+ * as before (its read, its cycles, then the events). The 3DS only: elsewhere every turn is run. */
+void sio_poll_skip(CPU *c, uint32_t addr, uint32_t mask, uint32_t turn) {
+#ifdef __3DS__
+    if ((addr & 0x1FFFFFFFu) != 0x1F801044u || !turn || (s.stat & mask) || c->cycles >= c->next_event)
+        return;
+    uint64_t turns = (c->next_event - c->cycles + turn - 1) / turn;    /* the one reaching the event */
+    c->cycles += (turns - 1) * turn;
+#else
+    (void)c; (void)addr; (void)mask; (void)turn;
+#endif
+}

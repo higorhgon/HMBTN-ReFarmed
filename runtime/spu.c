@@ -466,12 +466,18 @@ static void block_end(int i, Voice *vc, uint32_t non)
 
 static inline int32_t interpolate(const Voice *vc)
 {
+#ifdef __3DS__
+    const int16_t *s = &vc->buf[vc->counter >> 12];
+    int32_t frac = (int32_t)((vc->counter >> 4) & 0xFF);
+    return s[1] + (((s[2] - s[1]) * frac) >> 8);
+#else
     uint32_t i = (vc->counter >> 4) & 0xFF;
     const int16_t *s = &vc->buf[vc->counter >> 12];
     return ((gauss_table[0x0FF - i] * s[0]) >> 15) +   /* oldest */
            ((gauss_table[0x1FF - i] * s[1]) >> 15) +   /* older  */
            ((gauss_table[0x100 + i] * s[2]) >> 15) +   /* old    */
            ((gauss_table[0x000 + i] * s[3]) >> 15);    /* new    */
+#endif
 }
 
 /* ------------------------------------------------------------------------------------ */
@@ -772,15 +778,26 @@ void spu_dma_read(uint32_t *dst, int words)
 void spu_run(int samples, int16_t *out)
 {
     int n;
+    const uint32_t cnt  = S.reg[R_SPUCNT];
+    const uint32_t pmon = ((uint32_t)S.reg[R_PMON0] | ((uint32_t)(S.reg[R_PMON1] & 0xFF) << 16)) & ~1u;
+    const uint32_t non  = (uint32_t)S.reg[R_NON0] | ((uint32_t)(S.reg[R_NON1] & 0xFF) << 16);
+    const uint32_t eon  = (uint32_t)S.reg[R_EON0] | ((uint32_t)(S.reg[R_EON1] & 0xFF) << 16);
+    const int do_irq    = irq_armed();
+#ifdef __3DS__
+    const int do_reverb = 0;
+#else
+    const int do_reverb = (S.reg[R_EVOLL] != 0 || S.reg[R_EVOLR] != 0 || (cnt & 0x80));
+#endif
+
     for (n = 0; n < samples; n++) {
-        const uint32_t cnt  = S.reg[R_SPUCNT];
-        const uint32_t pmon = ((uint32_t)S.reg[R_PMON0] | ((uint32_t)(S.reg[R_PMON1] & 0xFF) << 16)) & ~1u;
-        const uint32_t non  = (uint32_t)S.reg[R_NON0] | ((uint32_t)(S.reg[R_NON1] & 0xFF) << 16);
-        const uint32_t eon  = (uint32_t)S.reg[R_EON0] | ((uint32_t)(S.reg[R_EON1] & 0xFF) << 16);
-        int32_t suml = 0, sumr = 0, rinl = 0, rinr = 0, rvl, rvr, outl, outr, prev_out = 0;
+        int32_t suml = 0, sumr = 0, rinl = 0, rinr = 0, rvl = 0, rvr = 0, outl, outr, prev_out = 0;
         int16_t cdl = 0, cdr = 0;
         int i;
 
+#ifdef __3DS__
+        /* Half-rate 22050 Hz: consume 2 CD audio samples per output sample to keep XA tempo exact */
+        { int16_t dl2 = 0, dr2 = 0; cdrom_audio_sample(&dl2, &dr2); }
+#endif
         if (!cdrom_audio_sample(&cdl, &cdr) || g_spu_effects_only)
             cdl = cdr = 0;
 
@@ -789,6 +806,13 @@ void spu_run(int samples, int16_t *out)
             Voice *vc = &S.voice[i];
             uint32_t step;
             int32_t o = 0;
+
+            /* Fast-skip completely idle voices (released & silent) */
+            if (vc->env == 0 && vc->phase == PH_RELEASE && !do_irq && !((pmon >> (i + 1)) & 1)) {
+                vc->out = 0;
+                prev_out = 0;
+                continue;
+            }
 
             if (vc->need_block)
                 decode_block(vc);
@@ -813,6 +837,9 @@ void spu_run(int samples, int16_t *out)
             }
 
             adsr_tick(vc, VREG(i, 4), VREG(i, 5));
+#ifdef __3DS__
+            adsr_tick(vc, VREG(i, 4), VREG(i, 5));
+#endif
             sweep_tick(&vc->vol[0], &vc->vol_counter[0], VREG(i, 0));
             sweep_tick(&vc->vol[1], &vc->vol_counter[1], VREG(i, 1));
 
@@ -824,9 +851,18 @@ void spu_run(int samples, int16_t *out)
             }
             if (step > 0x3FFF)
                 step = 0x4000;
+#ifdef __3DS__
+            vc->counter += (step << 1);
+            while (vc->counter >= (28u << 12)) {
+                block_end(i, vc, non);
+                if (vc->need_block && vc->counter >= (28u << 12))
+                    decode_block(vc);
+            }
+#else
             vc->counter += step;
             if (vc->counter >= (28u << 12))
                 block_end(i, vc, non);
+#endif
             prev_out = o;
         }
 
@@ -874,7 +910,8 @@ void spu_run(int samples, int16_t *out)
         }
 
         /* ---- reverb ---- */
-        reverb_tick(rinl, rinr, &rvl, &rvr);
+        if (do_reverb)
+            reverb_tick(rinl, rinr, &rvl, &rvr);
         /* mute (bit 14 clear) / SPU disable silence voices and reverb; CD audio passes */
         if ((cnt & (CNT_ENABLE | CNT_UNMUTE)) == (CNT_ENABLE | CNT_UNMUTE)) {
             outl += suml + ((rvl * sx16(S.reg[R_EVOLL])) >> 15);

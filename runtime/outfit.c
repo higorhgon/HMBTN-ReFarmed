@@ -101,7 +101,12 @@ void outfit_player_built(CPU *c) {
     if (places < 0x80000000u || places >= 0x80200000u) return;
     int x = (int16_t)MEM_R16(places), y = (int16_t)MEM_R16(places + 2);
     if (x < 0 || x + PAL_LEN > 1024 || y < 0 || y >= 512) return;
+#ifdef __3DS__
+    const uint16_t *gpu_vram_rect(int x, int y, int w, int h);   /* gpu.c (PERF11) */
+    const uint16_t *row = gpu_vram_rect(x, y, PAL_LEN, 1) + y * 1024 + x;
+#else
     const uint16_t *row = gpu_vram() + y * 1024 + x;
+#endif
     int slot = -1;
     for (int i = 0; i < 4; i++) if (done[i].y == y && done[i].x == x) { slot = i; break; }
     if (slot >= 0 && !memcmp(row, done[slot].ours, sizeof done[slot].ours)) {

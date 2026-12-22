@@ -8,6 +8,17 @@
 #include "psx.h"
 #include "gpu.h"
 #include "spu.h"
+#ifdef __3DS__
+#include <3ds.h>
+#include <setjmp.h>
+extern jmp_buf g_3ds_restart_jb;
+extern volatile int g_3ds_restart;
+extern void platform_shutdown(void);
+#ifdef __3DS__
+#include "3ds/close_3ds.h"
+#endif
+uint64_t g_3ds_spu_ticks;
+#endif
 
 uint32_t g_istat, g_imask;
 
@@ -94,7 +105,12 @@ void spu_catch_up(void) {
     if (g_view2_run) return;        /* no sound from the second view's run (p2view.c) */
     uint64_t now = g_cpu.cycles;
     if (now <= spu_cycle) return;
+#ifdef __3DS__
+    u64 t0_spu = svcGetSystemTick();
+    uint64_t n = (now - spu_cycle) / (CYCLES_PER_SAMPLE * 2u);
+#else
     uint64_t n = (now - spu_cycle) / CYCLES_PER_SAMPLE;
+#endif
     while (n > 0) {
         int chunk = n > 4096 ? 4096 : (int)n;
         spu_run(chunk, spu_buf);
@@ -105,8 +121,15 @@ void spu_catch_up(void) {
             platform_audio_push(spu_buf, chunk);
         }
         n -= (uint64_t)chunk;
+#ifdef __3DS__
+        spu_cycle += (uint64_t)chunk * (CYCLES_PER_SAMPLE * 2u);
+#else
         spu_cycle += (uint64_t)chunk * CYCLES_PER_SAMPLE;
+#endif
     }
+#ifdef __3DS__
+    g_3ds_spu_ticks += (uint64_t)(svcGetSystemTick() - t0_spu);
+#endif
 }
 
 void spu_irq_callback(void) { irq_raise(IRQ_SPU); }
@@ -160,14 +183,44 @@ static bool timer_stopped(int i) {
     return false;   /* T0/T1 sync modes: approximated as free running */
 }
 
-/* number of timer ticks between cycles a and b */
+/* PERF7: floor(n / d) for the timers' clocks. A timer read (a game polling one) took two 64-bit
+ * divisions (a library routine on the ARM11, which has no divide instruction); n only moves on a
+ * little between two of a timer's reads, so the quotient is carried on from the last one with its
+ * remainder: the same result, mostly with no division at all. */
+typedef struct { uint64_t n, q; uint32_t r, d; } DivMemo;
+static DivMemo tdiv[3];
+static uint64_t div_memo(DivMemo *m, uint64_t n, uint32_t d) {
+    if (m->d == d && n >= m->n && n - m->n < 0xF0000000u - (uint64_t)d) {
+        uint32_t add = (uint32_t)(n - m->n) + m->r;     /* < 2^32 */
+        if (add >= d) {
+            uint32_t k = add / d;
+            m->q += k;
+            add -= k * d;
+        }
+        m->n = n;
+        m->r = add;
+        return m->q;
+    }
+    m->d = d;
+    m->n = n;
+    m->q = n / d;
+    m->r = (uint32_t)(n - m->q * d);
+    return m->q;
+}
+
+/* number of timer ticks between cycles a and b (a: the timer's base, b at or after it, as
+ * timer_sync asks: a first, then b, from the memo) */
 static uint64_t timer_ticks(int i, uint64_t a, uint64_t b) {
     uint32_t src = (tm[i].mode >> 8) & 3;
     if (i == 0 && (src & 1)) {
-        uint64_t d = (uint64_t)dot_divider() * 7u;
-        return (b * 11u) / d - (a * 11u) / d;
+        uint32_t d = (uint32_t)dot_divider() * 7u;
+        uint64_t qa = div_memo(&tdiv[0], a * 11u, d);
+        return div_memo(&tdiv[0], b * 11u, d) - qa;
     }
-    if (i == 1 && (src & 1)) return line_at(b) - line_at(a);
+    if (i == 1 && (src & 1)) {
+        uint64_t qa = div_memo(&tdiv[1], a * 11u, GPU_CLK_PER_LINE * 7u);
+        return div_memo(&tdiv[1], b * 11u, GPU_CLK_PER_LINE * 7u) - qa;
+    }
     if (i == 2 && (src & 2)) return b / 8u - a / 8u;
     return b - a;
 }
@@ -185,13 +238,8 @@ static uint64_t timer_cycle_after(int i, uint64_t from, uint64_t ticks) {
     return from + ticks;
 }
 
-static void timer_sync(int i) {
-    Timer *t = &tm[i];
-    uint64_t now = g_cpu.cycles;
-    if (timer_stopped(i)) { t->base = now; return; }
-    uint64_t ticks = timer_ticks(i, t->base, now);
-    t->base = now;
-    if (!ticks) return;
+/* the counter of t after `ticks` more ticks, and its reached-target / reached-FFFFh bits */
+static void timer_advance(Timer *t, uint64_t ticks) {
     uint64_t cnt = (uint64_t)t->count + ticks;
     uint32_t tgt = t->target & 0xFFFF;
     if (t->mode & 8) {
@@ -216,6 +264,16 @@ static void timer_sync(int i) {
         }
     }
     t->count = (uint32_t)cnt;
+}
+
+static void timer_sync(int i) {
+    Timer *t = &tm[i];
+    uint64_t now = g_cpu.cycles;
+    if (timer_stopped(i)) { t->base = now; return; }
+    uint64_t ticks = timer_ticks(i, t->base, now);
+    t->base = now;
+    if (!ticks) return;
+    timer_advance(t, ticks);
 }
 
 static void timer_schedule(int i) {
@@ -313,6 +371,22 @@ static void run_call_test(CPU *c) {
 
 void fridge_text_tick(void);   /* fridge.c */
 
+/* HMBTN_CADENCE_LOG: prints every picture the shown buffer changes to (a game frame flip), with
+ * the frame (VBlank) count: the frames between two lines are how many VBlank one game frame took.
+ * 2 is the game's 30 fps; more means the game's own work passed the frame's VBlank budget and it
+ * slowed down (and the interpolation turned off) -- PERF2, runtime/3ds/pesquisa/PERF2.md */
+static void cadence_log(void) {
+    static int on = -1, last_y = -1;
+    if (on < 0) on = getenv("HMBTN_CADENCE_LOG") != NULL;
+    if (!on) return;
+    GpuDisplay d;
+    gpu_get_display(&d);
+    if (d.vram_y != last_y) {
+        fprintf(stderr, "cadence: f%llu y=%d\n", (unsigned long long)g_frame, d.vram_y);
+        last_y = d.vram_y;
+    }
+}
+
 static void on_vblank(void) {
     g_frame++;
     for (int k = 0; k < 4; k++)
@@ -325,6 +399,7 @@ static void on_vblank(void) {
     fridge_text_tick();                         /* the big fridge's words in an event (fridge.c) */
     irq_raise(IRQ_VBLANK);
     gpu_vblank();
+    cadence_log();
     bios_vblank();
     spu_catch_up();
     if (!machine_vblank()) platform_frame();    /* the second machine: no window, input from the first's */
@@ -336,6 +411,9 @@ static void on_vblank(void) {
 static int in_events;
 
 void events_run(CPU *c) {
+    /* Extra rendering and lookups run with the PS1 clock stopped. Keep events
+     * pending until normal execution resumes so IRQ handlers can wait on timers. */
+    if (g_cycle_scale == 0) return;
     if (g_view2_run) { p2view_events(c); return; }
     if (g_machine_probe) { c->next_event = UINT64_MAX; return; }   /* machine_hold's question */
     in_events++;
@@ -369,9 +447,19 @@ void events_run(CPU *c) {
     }
     if (call_pending && in_events == 0 && !g_in_exception) run_call_test(c);
     sched_update_next(c);
+#ifdef __3DS__
+    if (g_3ds_restart && !g_machine) {
+        memcard_flush();
+        longjmp(g_3ds_restart_jb, 1);
+    }
+#endif
     if (g_quit && !g_machine) {
         memcard_flush();
+#ifdef __3DS__
+        platform_close();          /* (3ds/close_3ds.c: with a time limit; it does not come back) */
+#else
         exit(0);
+#endif
     }
 }
 
@@ -385,3 +473,79 @@ void sched_machine(MachineAdd add) {
     add("call_pending", &call_pending, sizeof call_pending);
     add("in_events", &in_events, sizeof in_events);
 }
+
+#if defined(__3DS__) || defined(HM_ACK_TEST)
+/* PERF9: the pad's code waits for root counter 2 in loops that only call 80048190 until it returns
+ * non-zero: that function reads the counter (at the cycle it is called), the target and the mode,
+ * and returns whether the counter has gone `limit` (800B7E10) past `start` (800B7E0C), counting a
+ * wrap at the target, in 1/8 when mode bit 9 is clear. Here, at the function's entry from such a
+ * loop, the turns that return 0 and end before the next event are run on a copy of the counter (no
+ * read has an effect the turn after doesn't redo: the reached bits the read of the mode clears are
+ * set and cleared again by the turn that is run), adding their cycles as the code would; the turn
+ * left is run by the code itself. The cycles of a turn are the code's: 2 (jal) + the function's
+ * path + 2 (the branch), CYC each as compiled. */
+void timer2_wait_skip(CPU *c) {
+    Timer *t = &tm[2];
+    if (c->cycles >= c->next_event || timer_stopped(2)) return;
+    const int32_t start = (int32_t)MEM_R32(0x800B7E0Cu), limit = (int32_t)MEM_R32(0x800B7E10u);
+    const uint32_t tgt = t->target & 0xFFFF;
+    const int fine = (t->mode & 0x200u) != 0;            /* bit 9: the counter isn't divided by 8 */
+    const uint32_t c_lt = CYC(9) + (tgt ? CYC(7) : CYC(1));
+    const uint32_t c_base = CYC(17) + CYC(11) + (fine ? CYC(13) : CYC(15)) + CYC(3);
+    Timer v = *t;
+    uint64_t at = t->base, now = c->cycles;
+    for (int k = 0; k < 4096; k++) {
+        /* the counter as the read at `now` would find it */
+        uint64_t ticks = timer_ticks(2, at, now);
+        if (ticks) timer_advance(&v, ticks);
+        at = now;
+        int32_t n = (int32_t)(v.count & 0xFFFF);
+        uint32_t cost = c_base;
+        if (n < start) { n += tgt ? (int32_t)tgt : 0x10000; cost += c_lt; }
+        int32_t d = (int32_t)((uint32_t)n - (uint32_t)start);
+        if (!fine) d >>= 3;
+        if (!(d < limit)) break;                          /* this turn ends the wait: the code runs it */
+        /* the turn's end (the loop's EVCHK) and the next entry (FUNC_ENTER's) before the next event */
+        uint64_t next = now + cost + CYC(2) + CYC(2);
+        if (next >= c->next_event) break;                 /* the events after it: the code runs it */
+        now = next;
+    }
+    c->cycles = now;
+}
+
+/* PERF19: the pad's code waits for a byte's acknowledge (I_STAT bit 7) at 800475F0, watching root
+ * counter 2 for the time out: a turn reads the mode, the count, the target and the mode again,
+ * works out how far the counter has gone past `start` (r4) and goes on while that is below `limit`
+ * (r5) and the bit is clear. Called at the top of a turn: the turns that would all take the same
+ * path, with the counter short of its wrap and of the limit, and end before the next event, are
+ * counted at once (a turn leaves nothing but r2/r3, the counter brought up to date and the reached
+ * bits cleared, which the turn that is run does again). The cycles are the code's, CYC each as
+ * compiled. */
+void timer2_ack_skip(CPU *c) {
+    const Timer *t = &tm[2];
+    if (c->cycles >= c->next_event || timer_stopped(2) || (g_istat & 0x80u)) return;
+    const int32_t start = (int32_t)c->r[4], limit = (int32_t)c->r[5];
+    if (start < 0 || start > 0xFFFF || limit <= 0 || limit > 0xFFFF) return;
+    const uint32_t tgt = t->target & 0xFFFF;
+    const int fine = (t->mode & 0x200u) != 0;            /* bit 9: the counter isn't divided by 8 */
+    Timer v = *t;
+    const uint64_t ticks = timer_ticks(2, v.base, c->cycles);
+    if (ticks) timer_advance(&v, ticks);
+    int32_t n = (int32_t)(v.count & 0xFFFF), room;       /* room: the ticks before anything changes */
+    room = ((t->mode & 8) && n <= (int32_t)tgt ? (int32_t)tgt : 0xFFFF) - n;
+    uint32_t turn = CYC(15) + CYC(9) + (fine ? CYC(3) : CYC(4)) + CYC(9);
+    if (n < start) {
+        if (start - n < room) room = start - n;
+        n += tgt ? (int32_t)tgt : 0x10000;
+        turn += CYC(8) + (tgt ? CYC(7) : CYC(1));
+    }
+    const int32_t left = (fine ? limit : limit * 8) - (n - start);
+    if (left < room) room = left;
+    if (room <= 2 || !turn) return;
+    /* a tick is a cycle or 8 (timer_ticks); over any span one more tick at most than its length */
+    uint64_t span = (uint64_t)(uint32_t)(room - 2) * (((t->mode >> 8) & 2u) ? 8u : 1u);
+    const uint64_t event = c->next_event - 1u - c->cycles;
+    if (event < span) span = event;
+    c->cycles += (uint32_t)span / turn * turn;
+}
+#endif

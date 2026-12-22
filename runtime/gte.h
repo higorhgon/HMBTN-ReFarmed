@@ -33,3 +33,5 @@ int32_t  gte_widescreen_angle(int32_t a);
 size_t   gte_state_size(void);
 void     gte_save_state(void *dst);
 void     gte_load_state(const void *src);
+uint32_t gte_projection_hits(void);    /* PERF16: projections given back from the cache */
+void     gte_set_projection_cache(int on); /* PERF16: on by default */

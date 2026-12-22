@@ -2,6 +2,12 @@
  * Each requested sector is rebuilt bit-exactly (sync, MSF header, subheader, EDC, ECC) and
  * every chunk is checked against the CRC32 of the original disc data.  See tools/makepak.py. */
 #include "psx.h"
+#ifdef __3DS__
+#include <3ds.h>
+#include <zlib.h>
+uint64_t g_3ds_pak_ticks = 0;
+int g_3ds_pak_chunks = 0;
+#endif
 
 /* ------------------------------------------------------------------ inflate (RFC 1951) */
 typedef struct {
@@ -167,6 +173,12 @@ static int inf_stored(Inflate *s) {
 
 /* inflate a zlib stream; returns decompressed size or -1 (also used for PNG, texpack.c) */
 long zlib_inflate(const uint8_t *in, size_t inlen, uint8_t *out, size_t outlen) {
+#ifdef __3DS__
+    uLongf dlen = (uLongf)outlen;
+    if (uncompress((Bytef *)out, &dlen, (const Bytef *)in, (uLong)inlen) != Z_OK)
+        return -1;
+    return (long)dlen;
+#else
     if (inlen < 2 || (in[0] & 0x0F) != 8 || ((in[0] << 8) | in[1]) % 31 != 0) return -1;
     Inflate s = { in, inlen, 2, 0, 0, out, outlen, 0 };
     int last, err;
@@ -181,6 +193,7 @@ long zlib_inflate(const uint8_t *in, size_t inlen, uint8_t *out, size_t outlen) 
         if (err) return -1;
     } while (!last);
     return (long)s.outpos;
+#endif
 }
 
 /* ------------------------------------------------------------------ CRC32 / EDC / ECC */
@@ -271,7 +284,11 @@ static uint8_t *pak_verified;
 
 #define PAK_DAMAGED "HarvestMoonBTN.pak is damaged (chunk %u).\nRebuild it from your disc image: python build.py --pak"
 
+#ifdef __3DS__
+#define CACHE_N 32
+#else
 #define CACHE_N 8
+#endif
 static struct { int32_t chunk; uint32_t age; uint8_t data[16 * 2352]; } cache[CACHE_N];
 static uint32_t cache_clock;
 
@@ -305,6 +322,9 @@ bool cdpak_open(const char *path, uint32_t *total_sectors) {
 static const uint8_t *load_chunk(uint32_t c) {
     for (int i = 0; i < CACHE_N; i++)
         if (cache[i].chunk == (int32_t)c) { cache[i].age = ++cache_clock; return cache[i].data; }
+#ifdef __3DS__
+    u64 _pt0 = svcGetSystemTick();
+#endif
     int slot = 0;
     for (int i = 1; i < CACHE_N; i++) if (cache[i].age < cache[slot].age) slot = i;
     uint32_t clen = pak_offs[c + 1] - pak_offs[c];
@@ -329,6 +349,10 @@ static const uint8_t *load_chunk(uint32_t c) {
     }
     cache[slot].chunk = (int32_t)c;
     cache[slot].age = ++cache_clock;
+#ifdef __3DS__
+    g_3ds_pak_ticks += (svcGetSystemTick() - _pt0);
+    g_3ds_pak_chunks++;
+#endif
     return cache[slot].data;
 }
 

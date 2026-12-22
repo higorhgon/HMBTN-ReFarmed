@@ -481,6 +481,25 @@ SITE_HOOKS[0x80011C84] = 'savestate_point(c);'
 # (8001C0D4) has drawn the area's objects; in the delay slot of its last call (jal 80037848), s3 = the
 # TMD, s0 = past the objects' points.
 SITE_HOOKS[0x8001C194] = 'edge_fill(c);'
+# PERF8: the pad's byte loops wait for the SIO status (TX ready / RX not empty) in a loop of 9
+# cycles a turn that only reads it; it changes only at an event (sio.c), so the turns before the
+# one that reaches the next event are skipped at once (sio_poll_skip): the same cycles, the same
+# reads, without the ~100 turns a byte of a slow I/O read each
+SITE_HOOKS[0x8004732C] = 'sio_poll_skip(c, R[3] + 4u, 0x1u, CYC(9));'
+SITE_HOOKS[0x80047544] = 'sio_poll_skip(c, R[3] + 4u, 0x2u, CYC(9));'
+SITE_HOOKS[0x800473E8] = 'sio_poll_skip(c, R[3] + 4u, 0x2u, CYC(9));'
+# PERF9: ... and the loops that only wait for root counter 2 (80048190 until non-zero), called from
+# 8004703C, 80047340 and 800476A4: the turns before the one that ends the wait or meets an event are
+# counted at once at the function's entry (timer2_wait_skip, runtime/sched.c), on the 3DS
+ENTRY_HOOKS[0x80048190] = ('if (R[31] == 0x80047044u || R[31] == 0x80047348u || R[31] == 0x800476ACu) '
+                          'timer2_wait_skip(c);')
+# PERF19: run before the instruction at a label (after the cycles so far are counted): the tops of the
+# eight loops of 8001C37C, which draws a model's polygons one kind after another (MODEL_RUN, gte.c)
+LABEL_HOOKS = {a: 'MODEL_RUN(%d, 0x%02X010000u);' % (k, h) for k, (a, h) in enumerate((
+    (0x8001C3E4, 0x21), (0x8001C560, 0x31), (0x8001C6F4, 0x25), (0x8001C88C, 0x35),
+    (0x8001CA3C, 0x29), (0x8001CC00, 0x39), (0x8001CDE8, 0x2D), (0x8001CFD4, 0x3D)))}
+# ... and of the pad's wait for a byte's acknowledge (timer2_ack_skip, runtime/sched.c)
+LABEL_HOOKS[0x800475F0] = 'ACK_SKIP(c);'
 TAG_STORES_IN = {0x80016280, 0x800165D8, 0x80016C08, 0x800D7144, *HUD_BUILDERS}
 # Functions whose cost stays at the console's speed under the overclock (CYC): the libetc
 # VSync wait (80032CFC) times out after (n-1) << 15 turns of its loop, so a faster loop would
@@ -678,7 +697,7 @@ MODULE_ENTRY_HOOKS = {'saveload': {0x80136990: 'if (memcard_slot_auto()) { R[2] 
                                   0x800D688C: 'if (item_picture_from_disc(c)) { R[2] = 0; return; }',
                                   # the clock: what it builds goes to the right edge in widescreen and
                                   # turns see-through over the farmer (runtime/fixes.c)
-                                  0x800FB674: 'clock_begin(c);',
+                                  0x800FB674: 'if (g_hide_clock) return; clock_begin(c);',   # (the 3DS can show it on the bottom screen only)
                                   # bulk food: the shelf's buy question's new states (runtime/fixes.c)
                                   0x8011C298: 'if (bulk_food_state(c)) { R[2] = 0; return; }',
                                   0x80119AF0: 'if (bulk_wine_state(c)) { R[2] = 0; return; }',
@@ -713,6 +732,10 @@ MODULE_SITE_HOOKS['GF_FARM'].update({
     0x800FE9E0: 'R[2] = friend_next_wrap(R[2]);',
     0x800FEAB0: 'R[2] = friend_prev_wrap(R[2]);',
     0x800FC2D4: 'R[3] = friend_page(c, R[3]);'})
+# A gift judged (runtime/friends.c, wrapped by the 3DS's tastes.c): a talk script has asked how much
+# its villager likes the item in hand (800E8C14, stored by 800E8CE4), and a Harvest Sprite the same
+# (8010DE68, v1 at 8010DF10: s0 one was given today, s1 the sprite, s4 the item)
+MODULE_SITE_HOOKS['GF_FARM'].update({0x800E8CE4: 'gift_liked();', 0x8010DF10: 'R[3] = gift_sprite(R[3], R[16] != 0, R[17], (int16_t)R[20]);'})
 # Birthdays on the calendar (birthdays, runtime/friends.c): the hearts after the calendar's cursor
 # is drawn (800FA4F4 called from 800FA1B0), the names when its day's events are shown (8002261C
 # called from 800FA4C0) and once that text is loaded (80022A94, below)
@@ -1112,6 +1135,8 @@ class Emitter:
             if a in need:
                 flush()
                 P('L_%08X:' % a)
+                if a in LABEL_HOOKS and mod is self.main:
+                    P('  ' + LABEL_HOOKS[a])
             body_c = None
             if not i.has_delay:
                 cyc += insn_cycles(i)

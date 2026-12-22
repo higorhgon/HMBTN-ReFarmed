@@ -322,7 +322,7 @@ static void gotz_beside_greenhouse(uint8_t *out) {
 }
 
 /* the farm needs building: buildorder, a farm area, the buildings (or Gotz's way) out of order */
-static int wanted(uint32_t area, unsigned *t, int *g) {
+static int wanted(uint32_t area, uint32_t *t, int *g) {
     if (!g_cfg.buildorder || area >= FARM_AREAS) return 0;
     *t = standing();
     *g = gotz_stage();

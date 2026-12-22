@@ -241,8 +241,15 @@ bool memcard_switch_bank(int b, bool force) {
     memcard_load(0, p);
     sio_card_changed(0);
     snprintf(p, sizeof p, "%s/card_bank.txt", g_cfg.save_dir);
-    FILE *f = fopen(p, "w");
-    if (f) { fprintf(f, "%d\n", bank + 1); fclose(f); }
+    char tmp[sizeof p + 8];         /* (aside, then in its place: an end in the middle leaves the old one) */
+    snprintf(tmp, sizeof tmp, "%s.tmp", p);
+    FILE *f = fopen(tmp, "w");
+    if (f) {
+        bool ok = fprintf(f, "%d\n", bank + 1) > 0;
+        if (fclose(f)) ok = false;
+        if (ok) { remove(p); ok = !rename(tmp, p); }
+        if (!ok) remove(tmp);
+    }
     LOGI("memory card %d in slot 1", bank + 1);
     return true;
 }

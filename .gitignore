@@ -53,3 +53,15 @@ screenshots/
 # Python
 __pycache__/
 *.pyc
+
+# Nintendo 3DS build artifacts
+/runtime/3ds/build/
+*.3dsx
+*.elf
+*.smdh
+*.cia
+*.map
+# the icon and banner come from the player's disc (tools/make_art_3ds.py): the game's art
+/runtime/3ds/cia/icon.png
+/runtime/3ds/cia/banner.png
+/runtime/3ds/build-*/

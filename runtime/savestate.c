@@ -108,7 +108,15 @@ static int init(void) {
     return 1;
 }
 
+#ifdef __3DS__
+void gpuw_drain(void);   /* 3ds/gpuw.c: the GPU worker done with everything queued (PERF10) */
+#define GPU_IDLE() gpuw_drain()
+#else
+#define GPU_IDLE() ((void)0)
+#endif
+
 static void snap(uint8_t *b) {
+    GPU_IDLE();          /* the GPU's state as the game left it, not while the worker changes it */
     music = quick_music_held();
     for (int i = 0; i < nparts; i++) {
         if (part[i].p) memcpy(b + part[i].off, part[i].p, part[i].n);
@@ -118,6 +126,7 @@ static void snap(uint8_t *b) {
 
 static void unsnap(const uint8_t *b) {
     const uint8_t *gs = NULL;
+    GPU_IDLE();          /* nothing queued of the old state may run against the new one */
     for (int i = 0; i < nparts; i++) {
         if (part[i].p) memcpy(part[i].p, b + part[i].off, part[i].n);
         else gpu_load_state(gs = b + part[i].off);

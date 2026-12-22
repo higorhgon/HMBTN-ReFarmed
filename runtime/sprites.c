@@ -30,6 +30,7 @@
 #include "psx_recomp.h"
 #include "gpu.h"
 #include "text_pt.h"
+#include "friends.h"
 #include <string.h>
 
 #define SPRITES 0x8007A638u
@@ -874,4 +875,33 @@ void sprite_text_tick(CPU *c) {
     if (how_many == was) return;
     MEM_W16(TEXT_BUF + (uint32_t)count_at * 2, game_digit(how_many));
     game_call(c, SOUND, 5, 0);
+}
+
+/* The seven sprites read by the 3DS bottom screen's AGENDA tab (runtime/friends.h): the records
+ * above are the game's, only the reading is new. */
+int sprites_count(void) { return SPRITE_COUNT; }
+
+const char *sprites_name(int i) {
+    /* R5: check the Portuguese translation's names */
+    static const char *const names[SPRITE_COUNT] = {
+        "Chef", "Nappy", "Hoggy", "Timid", "Aqua", "Bold", "Staid",   /* as friends.c's birthdays */
+    };
+    return i >= 0 && i < SPRITE_COUNT ? names[i] : "";
+}
+
+int sprites_friendship(int i) {
+    if (i < 0 || i >= SPRITE_COUNT) return 0;
+    int f = (int16_t)MEM_R16(sprite(i) + 22);
+    return f < 0 ? 0 : f > 255 ? 255 : f;
+}
+
+int sprites_days_left(int i) {
+    if (i < 0 || i >= SPRITE_COUNT) return 0;
+    int d = (int16_t)MEM_R16(sprite(i) + 180);
+    return d < 0 ? 0 : d;
+}
+
+int sprites_job(int i) {
+    if (i < 0 || i >= SPRITE_COUNT) return 0;
+    return (int)(MEM_R16(sprite(i) + 184) & 7u);
 }

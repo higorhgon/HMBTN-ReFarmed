@@ -49,12 +49,62 @@ static int key_cmp(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
+#ifdef __3DS__
+/* On Nintendo 3DS, decoding all 243+ HD portraits (320x320) at boot would exceed
+ * FCRAM (~290 MB). Instead, we index <key>.png paths at boot (~64 KB, <20 ms)
+ * and lazily decode on demand into an 8-slot LRU cache (~5 MB max). */
+typedef struct { uint64_t key; char path[256]; } LazyTex3DS;
+static LazyTex3DS *lazy_imgs;
+static int nlazy, lazy_cap;
+#define LRU_3DS_SLOTS 8
+static TexImage lru_3ds[LRU_3DS_SLOTS];
+static uint32_t lru_3ds_seq[LRU_3DS_SLOTS];
+static uint32_t lru_3ds_tick;
+
+static uint16_t *png_load(const char *path, int *out_w, int *out_h, uint8_t **out_a, uint16_t **out_pc, uint32_t **out_c8);
+
+static int lazy_cmp(const void *a, const void *b)
+{
+    uint64_t x = ((const LazyTex3DS *)a)->key, y = ((const LazyTex3DS *)b)->key;
+    return x < y ? -1 : x > y;
+}
+
+const TexImage *texpack_find(uint64_t key)
+{
+    if (!nlazy) return NULL;
+    int lru = 0;
+    uint32_t oldest = 0xFFFFFFFFu;
+    for (int i = 0; i < LRU_3DS_SLOTS; i++) {
+        if (lru_3ds[i].px && lru_3ds[i].key == key) {
+            lru_3ds_seq[i] = ++lru_3ds_tick;
+            return &lru_3ds[i];
+        }
+        if (!lru_3ds[i].px) { lru = i; oldest = 0; }
+        else if (lru_3ds_seq[i] < oldest) { oldest = lru_3ds_seq[i]; lru = i; }
+    }
+    LazyTex3DS q = { key, "" };
+    const LazyTex3DS *hit = bsearch(&q, lazy_imgs, (size_t)nlazy, sizeof *lazy_imgs, lazy_cmp);
+    if (!hit) return NULL;
+
+    TexImage *slot = &lru_3ds[lru];
+    if (slot->px) {
+        free(slot->px); free(slot->thin); free(slot->a); free(slot->pc); free(slot->c8);
+        memset(slot, 0, sizeof *slot);
+    }
+    slot->px = png_load(hit->path, &slot->w, &slot->h, &slot->a, &slot->pc, &slot->c8);
+    if (!slot->px) return NULL;
+    slot->key = key;
+    lru_3ds_seq[lru] = ++lru_3ds_tick;
+    return slot;
+}
+#else
 const TexImage *texpack_find(uint64_t key)
 {
     TexImage k;
     k.key = key;
     return nimgs ? bsearch(&k, imgs, (size_t)nimgs, sizeof *imgs, key_cmp) : NULL;
 }
+#endif
 
 const TexImage *texpack_find3d(uint64_t key)
 {
@@ -304,6 +354,28 @@ static int load_dir(const char *dir, int d3)
     int *n = d3 ? &nimgs3 : &nimgs;
     if (!d)
         return *n;
+#ifdef __3DS__
+    if (!d3) {
+        /* Fast 3DS path: avoid per-file stat() and O(N^2) qsort inside readdir() */
+        while ((e = readdir(d))) {
+            const char *s = e->d_name;
+            if (s[0] == '.') continue;
+            if (strlen(s) == 20 && strspn(s, "0123456789abcdefABCDEF") == 16 &&
+                (!strcmp(s + 16, ".png") || !strcmp(s + 16, ".PNG"))) {
+                if (nlazy >= lazy_cap) {
+                    lazy_cap = lazy_cap ? lazy_cap * 2 : 256;
+                    lazy_imgs = realloc(lazy_imgs, (size_t)lazy_cap * sizeof *lazy_imgs);
+                }
+                lazy_imgs[nlazy].key = strtoull(s, NULL, 16);
+                snprintf(lazy_imgs[nlazy].path, sizeof lazy_imgs[nlazy].path, "%s/%s", dir, s);
+                nlazy++;
+            }
+        }
+        closedir(d);
+        if (nlazy > 1) qsort(lazy_imgs, (size_t)nlazy, sizeof *lazy_imgs, lazy_cmp);
+        return nlazy;
+    }
+#endif
     while ((e = readdir(d))) {
         const char *s = e->d_name;
         char path[1200];
@@ -364,8 +436,13 @@ int texpack_load(const char *dir)
 {
     remember(dir, 0);
     load_dir(dir, 0);
+#ifdef __3DS__
+    g_texpack = nlazy > 0;
+    return nlazy;
+#else
     g_texpack = nimgs > 0;
     return nimgs;
+#endif
 }
 
 int texpack_load3d(const char *dir)

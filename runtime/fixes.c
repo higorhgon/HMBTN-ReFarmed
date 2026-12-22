@@ -489,6 +489,7 @@ static uint32_t stamina_row(uint32_t ot, uint32_t p, int y, int label, uint32_t 
  * gets one of its own, the glyphs' (E100060Eh, 50% / 50%), drawn first. Kept apart for the game,
  * the second window's run and the second machine. */
 int g_clock_draw;
+int g_hide_clock;        /* the 3DS shows the time on the bottom screen: the clock isn't drawn (its option) */
 static uint32_t clock_ot;
 #define FADE_BODY 40                    /* how high the farmer is above its feet */
 #define FADE_HOLD 20                    /* frames it stays see-through after (no blinking) */
@@ -1143,6 +1144,14 @@ static void pictures_balance(CPU *c) {
             picture_from_disc_now = 0;
         }
     }
+}
+
+/* after the bottom screen of the 3DS has moved things in the rucksack itself (3ds/ui.c) */
+void bag_stack_pictures(void) {
+    CPU keep = g_cpu;
+    g_cpu.r[29] -= 256;
+    pictures_balance(&g_cpu);
+    g_cpu = keep;
 }
 
 /* from's onto to's (the same item) up to 99; what does not fit stays in from */

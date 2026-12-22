@@ -14,6 +14,15 @@
 #include <time.h>
 #include <ctype.h>
 #include <sys/stat.h>
+#ifdef __3DS__
+#include <3ds.h>
+#include <setjmp.h>
+#include "gpuw.h"
+#include "sndw.h"
+jmp_buf g_3ds_restart_jb;
+volatile int g_3ds_restart;
+extern void c3d_reset_state(void);
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #include <direct.h>
@@ -47,7 +56,11 @@ static void mkdir_p(const char *path) {
  * cards, the log, screenshots. Windows: %APPDATA%\HarvestMoonBTN; else $XDG_DATA_HOME or
  * ~/.local/share/HarvestMoonBTN. */
 void config_user_dir(char *out, size_t n) {
-#ifdef _WIN32
+#ifdef __3DS__
+    snprintf(out, n, "sdmc:/3ds/hmbtn");
+    mkdir_p(out);
+    return;
+#elif defined(_WIN32)
     const char *base = getenv("APPDATA");
     snprintf(out, n, "%s/HarvestMoonBTN", base ? base : ".");
 #else
@@ -108,7 +121,12 @@ static char exe_dir[1024];
 const char *exe_dir_path(void) { return exe_dir; }
 
 static void find_exe_dir(const char *argv0) {
-#ifdef _WIN32
+#ifdef __3DS__
+    (void)argv0;
+    snprintf(exe_dir, sizeof exe_dir, "sdmc:/3ds/hmbtn/");
+    mkdir_p("sdmc:/3ds/hmbtn");
+    return;
+#elif defined(_WIN32)
     GetModuleFileNameA(NULL, exe_dir, sizeof exe_dir);
 #elif defined(__APPLE__)
     uint32_t size = sizeof exe_dir;
@@ -399,7 +417,11 @@ int config_save(const char *section, const char *key, const char *value) {
         if (!strncmp(b, key, kl) && (b[kl] == ' ' || b[kl] == '\t' || b[kl] == '=')) { at = l; break; }
         if (!sec && !strncmp(b, head, strlen(head))) sec = end;
     }
-    if (!(f = fopen(ini_path, "w"))) return 0;
+    /* written beside it and put in its place: an end in the middle (the 3DS's close, a power cut)
+     * leaves the old file whole */
+    char tmp[sizeof ini_path + 8];
+    snprintf(tmp, sizeof tmp, "%s.tmp", ini_path);
+    if (!(f = fopen(tmp, "w"))) return 0;
     if (at) {                       /* the key's line, replaced */
         fwrite(text, 1, (size_t)(at - text), f);
         fputs(line, f);
@@ -412,7 +434,9 @@ int config_save(const char *section, const char *key, const char *value) {
         fputs(text, f);
         fprintf(f, "%s\n%s\n%s", len && text[len - 1] != '\n' ? "\n" : "", head, line);
     }
-    fclose(f);
+    if (fclose(f)) { remove(tmp); return 0; }
+    remove(ini_path);               /* (rename over a file fails on some systems, the SD card's included) */
+    if (rename(tmp, ini_path)) return 0;
     ini_time = ini_changed();       /* (not a change for config_cheats) */
     return 1;
 }
@@ -603,6 +627,27 @@ int main(int argc, char **argv) {
     g_cfg.mapext = 1;
     g_cfg.depthtest = 1;
     g_cfg.smoothshading = 1;
+#ifdef __3DS__
+    g_cfg.renderer_vk = 1;
+    g_cfg.upscale = 2;
+    g_cfg.pgxp = 1;
+    g_cfg.perspective = 1;
+    g_cfg.interp = 1;
+    g_cfg.ws_w = 5;
+    g_cfg.ws_h = 3;
+    g_cfg.portraits = 1;
+    g_cfg.fast_cd = 1;
+    /* 200% on every 3DS (PERF2, runtime/3ds/pesquisa/PERF2.md): the game's own work in a frame
+     * is charged in emulated cycles, and in heavy scenes (near the river, ~480 draws) it passes
+     * one VBlank's budget below 200% -- the frame then takes 3 VBlank (the world at 20 fps) and
+     * the interpolation turns off. The Old 3DS gets it too: that cliff is worse than running a
+     * heavy scene a little slow in real time at the game's 30 fps. */
+    g_cfg.overclock = 200;
+    g_cfg.smoothshading = 0;
+    g_cfg.depthtest = 0;
+    g_cfg.crackfix = 0;
+    g_cfg.mapext = 0;
+#endif
     for (int s = 0; s < 2; s++)
         for (int i = 0; i < CRT_PARAMS; i++) g_cfg.crt_param[s][i] = crt_params[s][i].def;
     g_cfg.crt_smooth = 1;
@@ -786,6 +831,12 @@ int main(int argc, char **argv) {
     }
     if (g_cfg.overclock < 100) g_cfg.overclock = 100;
     if (g_cfg.overclock > 400) g_cfg.overclock = 400;
+#ifdef __3DS__
+    /* PERF2: the floor on the 3DS is 200%, not 100%: an hmbtn.ini left by an older build (the
+     * bottom screen's overclock option used to save 100% with one tap) must not put the emulated
+     * CPU back below the budget heavy scenes need to fit one VBlank (see the default above). */
+    if (g_cfg.overclock < 200) g_cfg.overclock = 200;
+#endif
     g_cycle_scale = 256u * 100u / (uint32_t)g_cfg.overclock;
     if (g_cfg.overclock != 100) LOGI("CPU overclock %d%%", g_cfg.overclock);
     LOGI("build %08x (online co-op connects only to the same)", netplay_build_id());
@@ -918,6 +969,53 @@ int main(int argc, char **argv) {
     g_cpu.sr = 0x40000401u;   /* COP2 enabled, IRQs enabled (I_MASK is still 0) */
     g_pad_connected[0] = true;
 
+#ifdef __3DS__
+    if (setjmp(g_3ds_restart_jb) != 0) {
+        g_3ds_restart = 0;
+        g_quit = 0;
+        gpuw_reset();   /* PERF3: no queued GPU/SPU command of the old run may reach the fresh state */
+        sndw_reset();
+        c3d_reset_state();
+        load_ini(ini_path);
+        if (g_cfg.upscale < 1) g_cfg.upscale = 1;
+        if (g_cfg.upscale > 2) g_cfg.upscale = 2;
+        g_cfg.renderer_vk = 1;
+        if (g_cfg.overclock < 200) g_cfg.overclock = 200;   /* PERF2: the boot path's floor again -- a restart re-reads the ini */
+        g_cycle_scale = 256u * 100u / (uint32_t)g_cfg.overclock;
+        mem_reset();
+        gte_reset();
+        gte_set_precise_cull(g_cfg.precisecull);
+        gpu_init();
+        g_truecolor = g_cfg.truecolor;
+        vkr_init(g_cfg.upscale, 0);
+        g_pgxp = g_cfg.pgxp && g_cfg.upscale > 1;
+        g_pgxp_persp = g_pgxp && g_cfg.perspective;
+        g_sprite_depth = g_pgxp && g_cfg.sprite_depth;
+        if (g_cfg.ws_w) {
+            int num = 4 * g_cfg.ws_h, den = 3 * g_cfg.ws_w;
+            gte_set_widescreen(num, den);
+            g_sprite_ws = g_cfg.upscale > 1 ? (float)num / (float)den : 1.0f;
+            g_scene_3d = platform_3d_scene;
+        } else {
+            gte_set_widescreen(1, 1);
+            g_sprite_ws = 1.0f;
+            g_scene_3d = NULL;
+        }
+        g_sprite_tags = (g_cfg.upscale > 1) && (g_pgxp || g_cfg.ws_w || g_texpack || g_btnstyle);
+        if (g_cfg.interp && g_pgxp) gpu_interp_enable();
+        spu_init();
+        dma_init();
+        cdrom_init();
+        sio_init();
+        timers_init();
+        sched_init();
+        bios_init();
+        g_cpu.sr = 0x40000401u;
+        g_pad_connected[0] = true;
+        gpuw_apply();   /* PERF3: the ini may have switched the workers on or off since the boot */
+        sndw_apply();
+    }
+#endif
     machine_init(load_exe);
     load_exe();
     netplay_quit();

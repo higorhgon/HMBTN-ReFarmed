@@ -3,6 +3,14 @@
  * 37800->44100 Hz zigzag interpolation. */
 #include "psx.h"
 #include <ctype.h>
+#ifdef __3DS__
+#include <3ds.h>
+/* The 3DS's bottom screen (runtime/3ds/ui_art.c) reads the game's art from its own thread while
+ * the game reads the disc: the sectors below are then taken under a lock, and g_cdrom_ready says
+ * the game's data is open (the bottom screen's painter waits for it before reading anything). */
+static LightLock g_disc_lock;
+volatile int g_cdrom_ready;
+#endif
 
 #define SECTOR_RAW 2352
 
@@ -23,10 +31,16 @@ static bool path_dir(const char *p, char *dir, size_t n) {
 }
 
 bool cdrom_open_image(const char *path) {
+#ifdef __3DS__
+    LightLock_Init(&g_disc_lock);   /* single-threaded here: the bottom screen's painter waits for g_cdrom_ready */
+#endif
     char binpath[2048];
     size_t pl = strlen(path);
     if (pl > 4 && !strcasecmp(path + pl - 4, ".pak")) {
         use_pak = cdpak_open(path, &disc_sectors);
+#ifdef __3DS__
+        g_cdrom_ready = use_pak;
+#endif
         return use_pak;
     }
     snprintf(binpath, sizeof binpath, "%s", path);
@@ -56,15 +70,27 @@ bool cdrom_open_image(const char *path) {
     long sz = ftell(disc);
     disc_sectors = (uint32_t)(sz / SECTOR_RAW);
     LOGI("disc image %s: %u sectors", binpath, disc_sectors);
+#ifdef __3DS__
+    g_cdrom_ready = disc_sectors > 16;
+#endif
     return disc_sectors > 16;
 }
 
 int cdrom_read_sector_raw(uint32_t lba, uint8_t *buf) {
-    if (use_pak) return cdpak_read_sector(lba, buf);
-    if (!disc || lba >= disc_sectors) { memset(buf, 0, SECTOR_RAW); return 0; }
-    fseek(disc, (long)lba * SECTOR_RAW, SEEK_SET);
-    if (fread(buf, 1, SECTOR_RAW, disc) != SECTOR_RAW) return 0;
-    return 1;
+#ifdef __3DS__
+    LightLock_Lock(&g_disc_lock);   /* the bottom screen's painter reads beside the game */
+#endif
+    int r;
+    if (use_pak) r = cdpak_read_sector(lba, buf);
+    else if (!disc || lba >= disc_sectors) { memset(buf, 0, SECTOR_RAW); r = 0; }
+    else {
+        fseek(disc, (long)lba * SECTOR_RAW, SEEK_SET);
+        r = fread(buf, 1, SECTOR_RAW, disc) == SECTOR_RAW;
+    }
+#ifdef __3DS__
+    LightLock_Unlock(&g_disc_lock);
+#endif
+    return r;
 }
 
 /* simple ISO9660 path lookup ("\\DIR\\FILE.EXT;1" style or "DIR/FILE") */

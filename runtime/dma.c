@@ -36,14 +36,67 @@ static uint32_t tmpbuf[0x10000 * 2];
 extern int g_ja_icons;                  /* japanese.c: the HUD's icons moved (build.py --lang ja) */
 int ja_dma_packet(uint32_t *w, uint32_t cnt, uint32_t page);
 
+#ifdef __3DS__
+#include <3ds.h>
+#include "gpuw.h"
+uint64_t g_3ds_gpulist_ticks;   /* platform_3ds.c's frame report */
+uint32_t g_3ds_n_words, g_3ds_n_lists;   /* PERF4 gpuprof: GP0 words walked / lists walked */
+int g_3ds_walk_active;          /* PERF4: 1 while a DMA list is walked -- attributes the commands
+                                 * of core 0's gpu= (gpu.c); the interpolation replay (core 2) never
+                                 * walks a list, so its commands are told apart from the walk's */
+extern int g_3ds_gpuprof;
+/* one GP0 word for the GPU worker (PERF3), with the RAM address it was read from -- the worker
+ * sets g_gp0_addr from it, so PGXP sees the same addresses it sees today; with no worker, the
+ * direct call with today's global address. The words are queued, not pointed at: the game may
+ * rewrite the list as soon as the DMA is issued. */
+static inline void gp0_word(uint32_t w, uint32_t addr) {
+    if (g_3ds_gpuprof) g_3ds_n_words++;
+    if (gpuw_on()) gpuw_push_gp0(w, addr);
+    else { g_gp0_addr = addr; gpu_write_gp0(w); }
+}
+#else
+static inline void gp0_word(uint32_t w, uint32_t addr) { g_gp0_addr = addr; gpu_write_gp0(w); }
+#endif
+#ifdef __3DS__
+void gpu_write_gp0_packet(const uint8_t *ram, uint32_t a0, uint32_t cnt);   /* gpu.c (PERF8) */
+#endif
+static void gpu_list_walk(uint32_t addr, const uint8_t *ram);
 static void gpu_list(uint32_t addr, const uint8_t *ram) {
+#ifdef __3DS__
+    u64 t0 = svcGetSystemTick();
+    if (g_3ds_gpuprof) g_3ds_n_lists++;
+    if (gpuw_on()) gpuw_list_begin();   /* PERF10: the 3D-scene state the list's commands see */
+    g_3ds_walk_active = 1;
+    gpu_list_walk(addr, ram);
+    g_3ds_walk_active = 0;
+    g_3ds_gpulist_ticks += svcGetSystemTick() - t0;
+#else
+    gpu_list_walk(addr, ram);
+#endif
+}
+static void gpu_list_walk(uint32_t addr, const uint8_t *ram) {
     int guard = 0;
     uint32_t mode = 0xE1000000u;        /* the drawing mode last given (for g_ja_icons) */
     if (g_smooth_shading && g_gpu_route != 2)  /* the game's GPU walks it (2: only the second view's) */
+#ifdef __3DS__
+        gpuw_smooth_scan(addr, gte_read_ctrl(26) & 0xFFFFu, (int32_t)gte_read_ctrl(24), (int32_t)gte_read_ctrl(25));
+#else
         gpu_smooth_scan(addr, ram, gte_read_ctrl(26) & 0xFFFFu, (int32_t)gte_read_ctrl(24), (int32_t)gte_read_ctrl(25));
+#endif
     for (;;) {
-        uint32_t hdr, w;
+        uint32_t hdr, w, last_a = (addr + 4) & 0x1FFFFC;
         memcpy(&hdr, ram + (addr & 0x1FFFFC), 4);
+#ifdef __3DS__
+        /* PERF19: an entry with no packet (most of the ordering table) only leads to the next one;
+         * and the next packet is asked for while this one is sent */
+        while (!(hdr >> 23) && guard < 0x100000) {
+            addr = hdr & 0x1FFFFC;
+            guard++;
+            memcpy(&hdr, ram + addr, 4);
+        }
+        last_a = (addr + 4) & 0x1FFFFC;
+        __builtin_prefetch(ram + (hdr & 0x1FFFFC));
+#endif
         uint32_t cnt = hdr >> 24;
         uint32_t own[16];
         int page = -1;
@@ -51,19 +104,41 @@ static void gpu_list(uint32_t addr, const uint8_t *ram) {
             for (uint32_t k = 0; k < cnt; k++) memcpy(&own[k], ram + ((addr + 4 + k * 4) & 0x1FFFFC), 4);
             page = ja_dma_packet(own, cnt, mode & 0x1Fu);
         }
-        if (page >= 0) gpu_write_gp0((mode & ~0x1Fu) | (uint32_t)page);
+        if (page >= 0) gp0_word((mode & ~0x1Fu) | (uint32_t)page, last_a);
+#ifdef __3DS__
+        if (page == -1 && cnt && gpuw_on()) {      /* PERF15: the packet at once to the worker's ring */
+            uint32_t a0 = (addr + 4) & 0x1FFFFC;
+            if (g_3ds_gpuprof) g_3ds_n_words += cnt;
+            memcpy(&w, ram + a0, 4);
+            if (w >> 24 == 0xE1) mode = w;
+            gpuw_push_packet(ram, a0, cnt);
+            last_a = (addr + 4 + (cnt - 1) * 4) & 0x1FFFFC;
+        } else
+        if (page == -1 && cnt && !gpuw_on()) {     /* PERF8: the packet at once, as gp0_word would give it */
+            uint32_t a0 = (addr + 4) & 0x1FFFFC;
+            if (g_3ds_gpuprof) g_3ds_n_words += cnt;
+            memcpy(&w, ram + a0, 4);
+            if (w >> 24 == 0xE1) mode = w;
+            gpu_write_gp0_packet(ram, a0, cnt);
+            last_a = (addr + 4 + (cnt - 1) * 4) & 0x1FFFFC;
+        } else
+#endif
         for (uint32_t k = 0; k < cnt; k++) {
-            g_gp0_addr = (addr + 4 + k * 4) & 0x1FFFFC;   /* for PGXP */
-            memcpy(&w, ram + g_gp0_addr, 4);
+            uint32_t a = (addr + 4 + k * 4) & 0x1FFFFC;   /* for PGXP */
+            memcpy(&w, ram + a, 4);
             if (w >> 24 == 0xE1 && k == 0) mode = w;
             if (page != -1) w = own[k];
-            gpu_write_gp0(w);
+            gp0_word(w, a);
+            last_a = a;
         }
-        if (page >= 0 || page == -3) gpu_write_gp0(mode);
+        if (page >= 0 || page == -3) gp0_word(mode, last_a);
         if (hdr & 0x800000) break;
         addr = hdr & 0x1FFFFC;
         if (++guard > 0x100000) { LOGE("GPU DMA linked list loop"); break; }
     }
+#ifdef __3DS__
+    if (!gpuw_on())   /* with the worker, the game's core never touches g_gp0_addr: the worker sets it from the ring */
+#endif
     g_gp0_addr = 0xFFFFFFFFu;
 }
 
@@ -122,6 +197,14 @@ static void run_channel(int n) {
 
     switch (n) {
     case 6: /* OTC: reverse clear ordering table */
+#ifdef __3DS__
+        if (addr >= words * 4u) {       /* PERF19: the same, not wrapping below address 0 */
+            uint32_t *o = (uint32_t *)(void *)(g_ram + addr), v = addr - 4u;
+            for (uint32_t k = words - 1; k; k--, v -= 4u) *o-- = v;
+            *o = 0x00FFFFFFu;
+            break;
+        }
+#endif
         for (uint32_t k = 0; k < words; k++) {
             uint32_t a = (addr - k * 4) & 0x1FFFFC;
             ram_w32(a, (k == words - 1) ? 0x00FFFFFF : ((a - 4) & 0x1FFFFF));

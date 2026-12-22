@@ -41,6 +41,33 @@
 #include <string.h>
 #include <stdio.h>
 
+#ifdef __3DS__
+#include <3ds.h>
+uint64_t g_3ds_edge_ticks;      /* platform_3ds.c's frame report */
+/* PERF4 gpuprof: the breakdown of edge= (the area hash, wide_parts, the copies' selection and
+ * their drawing) and the counters of what they do */
+uint64_t g_3ds_ef_t_hash, g_3ds_ef_t_parts, g_3ds_ef_t_sel, g_3ds_ef_t_draw;
+uint32_t g_3ds_ef_n, g_3ds_ef_ntodo, g_3ds_ef_wdrawn, g_3ds_ef_ncopies, g_3ds_ef_cdrawn, g_3ds_ef_nhash;
+/* PERF4: what the phases iterate over, per frame (the report divides by the frames of the window):
+ * sel_iter = the copies' selection loop (columns x uncovered offsets); seen = the PART_SEEN calls
+ * of wide_parts; pc = the polygons it parses there; cpol = the polygons the copies' loop considered,
+ * cdrawn = the PART_DRAWs it made, coff = the polygons it skipped for being outside the view.
+ * The edge copies' GPU commands are NOT told apart here: PART_DRAW only fills the game's primitive
+ * buffer -- the commands reach the GPU when the game flushes that buffer, after edge_fill returned
+ * (gpu.c's walk counters cannot see them either: it is the game's own DMA list by then). */
+uint32_t g_3ds_ef_sel_iter, g_3ds_ef_seen, g_3ds_ef_pc, g_3ds_ef_cpol, g_3ds_ef_coff;
+uint32_t g_3ds_ef_cfull;   /* frames the copies' loop stopped on the primitive buffer's room */
+uint32_t g_3ds_ef_vfast, g_3ds_ef_vslow;   /* in_view calls on the 32-bit / the int64 path */
+/* where parts= and sel= go (the pairs of svcGetSystemTick cost the frames they measure) */
+uint64_t g_3ds_ef_t_planes, g_3ds_ef_t_todo, g_3ds_ef_t_seen, g_3ds_ef_t_rv, g_3ds_ef_t_selloop;
+int g_3ds_ef_active;            /* gpu.c: 1 while the edge copies are drawn (attributes their GPU commands) */
+extern int g_3ds_gpuprof;
+/* the area hash of this frame, computed by wide_parts for edge_fill_run to reuse (the same TMD,
+ * the same points, the same frame -- the second area_hash_of call per frame was pure repetition) */
+static uint32_t g_wide_hash;
+static int g_wide_hash_set;
+#endif
+
 #define AREA_KIND 0x800A0466u     /* halfword: the kind of area */
 #define DRAW_SET 0x8005E3C0u      /* -> the frame's drawing set: +280 its primitive buffer's next free byte, +292 its start */
 #define PRIM_ROOM 96000u
@@ -50,6 +77,7 @@
 #define GP_POLYS 628u             /* gp+628: polygons drawn by the renderer (its result) */
 #define CELL 1600
 #define REACH 5                   /* copies outward, at most */
+_Static_assert((REACH + 1) * (REACH + 1) <= 64, "edge offsets must fit in the coverage mask");
 #define MARGIN 48                 /* picture units around the view */
 #define FARM_KIND 1               /* the area the tuned values below were made for */
 #define RISE_MAX 400              /* the most a copy is raised or lowered by, a cell further (the farm: FARM_RISE_MAX) */
@@ -216,24 +244,186 @@ static int covered(int x0, int x1, int z0, int z1) {
     return on * 2 > area;
 }
 
+/* Which outward offsets survive the terrain overlap test. This depends on the
+ * area's model and overlap, while the camera still picks the copies every frame. */
+static struct {
+    uint64_t uncovered;
+    int ex, ez, sx, sz;
+} edge_cols[MAX_COLS];
+
+static void build_edge_columns(int overlap) {
+    for (int k = 0; k < ncols; k++) {
+        const Column *col = &cols[k];
+        edge_cols[k].uncovered = 0;
+        if (!col->count) continue;
+        int ex = find_col(col->x + CELL, col->z) < 0 ? 1 : find_col(col->x - CELL, col->z) < 0 ? -1 : 0;
+        int ez = find_col(col->x, col->z + CELL) < 0 ? 1 : find_col(col->x, col->z - CELL) < 0 ? -1 : 0;
+        int sx = col->x1 - col->x0, sz = col->z1 - col->z0;
+        if ((!ex && !ez) || sx < 200 || sz < 200) continue;
+        if (abs(sx - CELL) <= 200) sx = CELL;
+        if (abs(sz - CELL) <= 200) sz = CELL;
+        edge_cols[k].ex = ex; edge_cols[k].ez = ez;
+        edge_cols[k].sx = sx; edge_cols[k].sz = sz;
+        for (int a = 0; a <= (ex ? REACH : 0); a++)
+            for (int b = 0; b <= (ez ? REACH : 0); b++) {
+                if (!a && !b) continue;
+                int dx = ex * a * (sx - overlap), dz = ez * b * (sz - overlap);
+                if (!covered(col->x0 + dx, col->x1 + dx, col->z0 + dz, col->z1 + dz))
+                    edge_cols[k].uncovered |= UINT64_C(1) << (a * (REACH + 1) + b);
+            }
+    }
+}
+
 typedef struct { int32_t r[9], t[3], h, left, right, top, bottom; } View;   /* bounds: projection units about the centre */
+
+#ifdef __3DS__
+/* ARMv6 has no 64x64 multiply: int64 * int64 expands to ~10 instructions, and in_view runs thousands
+ * of times per frame. When the view matrix is small (|r| <= 2^16, |t| <= 2^24, set by read_view) and
+ * the box is near the origin, every product fits int32 operands -> single smull/umull each, and the
+ * arithmetic is exact in both widths, so the result is identical. view_small/IVRANGE pick the path.
+ * PC keeps the original int64 body below (x86-64 has a native 64x64 multiply; nothing to gain). */
+static int view_small;
+#define IVRANGE(p) ((uint32_t)((p) + (1 << 17)) < (uint32_t)(1 << 18))
+/* PERF19: with |r| < 2^13, |coordinates| <= 2^15, |t| <= 2^19, h and the bounds < 2^10 every value
+ * below fits in 32 bits: a corner's sum < 3 * 2^28, its view coordinate < 2^19 + 2^18, times h or a
+ * bound < 2^30 */
+static int view_tiny;
+#define IVTINY(p) ((uint32_t)((p) + (1 << 15)) <= (uint32_t)(1 << 16))
+
+/* in_view, all of it in 32 bits. The sides matter only with no corner behind, so the depths come first. */
+static int in_view32(const View *v, int x0, int x1, int y0, int y1, int z0, int z1,
+                     int32_t left, int32_t right, int32_t top, int32_t bottom) {
+    const int32_t *r = v->r;
+    const int32_t zx[2] = {r[6] * x0, r[6] * x1}, zy[2] = {r[7] * y0, r[7] * y1}, zz[2] = {r[8] * z0, r[8] * z1};
+    int32_t vz[8], depth = 0x7FFFFFFF;
+    int behind = 0;
+    for (int k = 0; k < 8; k++) {
+        const int32_t d = vz[k] = v->t[2] + ((zx[k & 1] + zy[k >> 2] + zz[(k >> 1) & 1]) >> 12);
+        if (d < 64) behind = 1;
+        else if (d < depth) depth = d;
+    }
+    if (depth == 0x7FFFFFFF) return -1;
+    if (behind) return depth;
+    /* out on the left: s <= (left - 1) z for left <= 0 and s < left z above; and so on */
+    const int32_t h = v->h;
+    const int32_t la = left <= 0, ta = top <= 0, ra = right >= 0, ba = bottom >= 0;
+    const int32_t xx[2] = {r[0] * x0, r[0] * x1}, xy[2] = {r[1] * y0, r[1] * y1}, xz[2] = {r[2] * z0, r[2] * z1};
+    int l = 1, o = 1;
+    for (int k = 0; k < 8 && (l | o); k++) {
+        const int32_t s = (v->t[0] + ((xx[k & 1] + xy[k >> 2] + xz[(k >> 1) & 1]) >> 12)) * h;
+        if (s >= (left - la) * vz[k] + la) l = 0;
+        if (s <= (right + ra) * vz[k] - ra) o = 0;
+    }
+    if (l | o) return -1;
+    const int32_t yx[2] = {r[3] * x0, r[3] * x1}, yy[2] = {r[4] * y0, r[4] * y1}, yz[2] = {r[5] * z0, r[5] * z1};
+    l = o = 1;
+    for (int k = 0; k < 8 && (l | o); k++) {
+        const int32_t s = (v->t[1] + ((yx[k & 1] + yy[k >> 2] + yz[(k >> 1) & 1]) >> 12)) * h;
+        if (s >= (top - ta) * vz[k] + ta) l = 0;
+        if (s <= (bottom + ba) * vz[k] - ba) o = 0;
+    }
+    return l | o ? -1 : depth;
+}
+
+/* 1: in_view is -1 for every box inside the box (middle c, half sizes hs). The true (unrounded) view
+ * coordinates are linear, so what holds at the corners holds inside; the rounding (down, by less
+ * than 1 each) is covered by the slack: a corner's s < s + h, z < z + 1, and the same inside. */
+static int none_in_view(const View *v, const int c[3], const int hs[3]) {
+    if (!view_tiny) return 0;
+    const int32_t *r = v->r;
+    int32_t x[3][2];
+    for (int a = 0; a < 3; a++) {
+        x[a][0] = c[a] - hs[a] - 1; x[a][1] = c[a] + hs[a] + 1;      /* (the middle is rounded) */
+        if (!IVTINY(x[a][0]) || !IVTINY(x[a][1])) return 0;
+    }
+    const int32_t h = v->h, left = v->left - MARGIN - 1, right = v->right + MARGIN + 1;
+    const int32_t top = v->top - MARGIN - 1, bottom = v->bottom + MARGIN + 1;
+    int far_ = 1, near_ = 1, l = 1, o = 1, u = 1, d = 1;
+    for (int k = 0; k < 8 && (near_ | (far_ & (l | o | u | d))); k++) {
+        const int32_t px = x[0][k & 1], py = x[1][k >> 2], pz = x[2][(k >> 1) & 1];
+        const int32_t z = v->t[2] + ((r[6] * px + r[7] * py + r[8] * pz) >> 12);
+        if (z >= 64) near_ = 0;
+        if (z < 65) far_ = 0;
+        const int32_t sx = (v->t[0] + ((r[0] * px + r[1] * py + r[2] * pz) >> 12)) * h;
+        const int32_t sy = (v->t[1] + ((r[3] * px + r[4] * py + r[5] * pz) >> 12)) * h;
+        if (sx - left * z > -h - 2 * abs(left)) l = 0;
+        if (sx - right * z < h + 2 * abs(right)) o = 0;
+        if (sy - top * z > -h - 2 * abs(top)) u = 0;
+        if (sy - bottom * z < h + 2 * abs(bottom)) d = 0;
+    }
+    return near_ | (far_ & (l | o | u | d));
+}
+#endif
 
 /* the depth of the box (x0..x1, y0..y1, z0..z1) if it can be in the picture, else -1 */
 static int in_view(const View *v, int x0, int x1, int y0, int y1, int z0, int z1) {
     int out_l = 1, out_r = 1, out_u = 1, out_d = 1, depth = 0x7FFFFFFF, front = 0, behind = 0;
+    int left = v->left - MARGIN, top = v->top - MARGIN;
+    int right = v->right + MARGIN, bottom = v->bottom + MARGIN;
+    /* Compare against the projected bounds before dividing. Adjust each bound
+     * to reproduce the original signed division, which truncates toward zero. */
+    int left_adjust = left <= 0, top_adjust = top <= 0;
+    int right_adjust = right >= 0, bottom_adjust = bottom >= 0;
+#ifdef __3DS__
+    int fast = view_small && IVRANGE(x0) && IVRANGE(x1) && IVRANGE(y0) && IVRANGE(y1) && IVRANGE(z0) && IVRANGE(z1);
+    if (g_3ds_gpuprof) { if (fast) g_3ds_ef_vfast++; else g_3ds_ef_vslow++; }
+    if (view_tiny && IVTINY(x0) && IVTINY(x1) && IVTINY(y0) && IVTINY(y1) && IVTINY(z0) && IVTINY(z1))
+        return in_view32(v, x0, x1, y0, y1, z0, z1, left, right, top, bottom);
+#endif
+#ifdef __3DS__
+    /* PERF18: each corner's products, made once per coordinate (a box has two values of each) and
+     * summed per corner: the same exact int64 sums, 18 multiplies instead of up to 72 */
+    int64_t px[2][3], py[2][3], pz[2][3];
+    if (fast)
+        for (int r = 0; r < 3; r++) {
+            px[0][r] = (int64_t)v->r[r * 3] * x0;
+            px[1][r] = (int64_t)v->r[r * 3] * x1;
+            py[0][r] = (int64_t)v->r[r * 3 + 1] * y0;
+            py[1][r] = (int64_t)v->r[r * 3 + 1] * y1;
+            pz[0][r] = (int64_t)v->r[r * 3 + 2] * z0;
+            pz[1][r] = (int64_t)v->r[r * 3 + 2] * z1;
+        }
+#endif
     for (int k = 0; k < 8; k++) {
+#ifdef __3DS__
+        if (fast) {
+            const int bx = k & 1, bz = (k >> 1) & 1, by = (k >> 2) & 1;
+            int64_t vz = (int64_t)v->t[2] + ((px[bx][2] + py[by][2] + pz[bz][2]) >> 12);
+            if (vz < 64) { behind = 1; continue; }
+            front = 1;
+            if (vz < depth) depth = (int)vz;
+            if (!behind && (out_l || out_r)) {
+                int64_t vx = (int64_t)v->t[0] + ((px[bx][0] + py[by][0] + pz[bz][0]) >> 12);
+                int64_t sx = (int64_t)(int32_t)vx * v->h;
+                if (sx >= (int64_t)(int32_t)(left - left_adjust) * (int32_t)vz + left_adjust) out_l = 0;
+                if (sx <= (int64_t)(int32_t)(right + right_adjust) * (int32_t)vz - right_adjust) out_r = 0;
+            }
+            if (!behind && (out_u || out_d)) {
+                int64_t vy = (int64_t)v->t[1] + ((px[bx][1] + py[by][1] + pz[bz][1]) >> 12);
+                int64_t sy = (int64_t)(int32_t)vy * v->h;
+                if (sy >= (int64_t)(int32_t)(top - top_adjust) * (int32_t)vz + top_adjust) out_u = 0;
+                if (sy <= (int64_t)(int32_t)(bottom + bottom_adjust) * (int32_t)vz - bottom_adjust) out_d = 0;
+            }
+            continue;
+        }
+#endif
         int64_t x = k & 1 ? x1 : x0, z = k & 2 ? z1 : z0, y = k & 4 ? y1 : y0;
-        int64_t vx = v->t[0] + ((v->r[0] * x + v->r[1] * y + v->r[2] * z) >> 12);
-        int64_t vy = v->t[1] + ((v->r[3] * x + v->r[4] * y + v->r[5] * z) >> 12);
         int64_t vz = v->t[2] + ((v->r[6] * x + v->r[7] * y + v->r[8] * z) >> 12);
         if (vz < 64) { behind = 1; continue; }            /* near or behind: the sides can't rule it out */
         front = 1;
         if (vz < depth) depth = (int)vz;
-        int64_t sx = vx * v->h / vz, sy = vy * v->h / vz;
-        if (sx >= v->left - MARGIN) out_l = 0;
-        if (sx <= v->right + MARGIN) out_r = 0;
-        if (sy >= v->top - MARGIN) out_u = 0;
-        if (sy <= v->bottom + MARGIN) out_d = 0;
+        if (!behind && (out_l || out_r)) {
+            int64_t vx = v->t[0] + ((v->r[0] * x + v->r[1] * y + v->r[2] * z) >> 12);
+            int64_t sx = vx * v->h;
+            if (sx >= (left - left_adjust) * vz + left_adjust) out_l = 0;
+            if (sx <= (right + right_adjust) * vz - right_adjust) out_r = 0;
+        }
+        if (!behind && (out_u || out_d)) {
+            int64_t vy = v->t[1] + ((v->r[3] * x + v->r[4] * y + v->r[5] * z) >> 12);
+            int64_t sy = vy * v->h;
+            if (sy >= (top - top_adjust) * vz + top_adjust) out_u = 0;
+            if (sy <= (bottom + bottom_adjust) * vz - bottom_adjust) out_d = 0;
+        }
     }
     if (!front || (!behind && (out_l || out_r || out_u || out_d))) return -1;
     return depth;
@@ -754,6 +944,14 @@ static int read_view(View *v) {
     v->right = gte_widescreen_widen(320 - ofx);
     v->top = -ofy;
     v->bottom = 240 - ofy;
+#ifdef __3DS__
+    view_small = 1;
+    for (int k = 0; k < 9; k++) if (v->r[k] > (1 << 16) || v->r[k] < -(1 << 16)) view_small = 0;
+    for (int k = 0; k < 3; k++) if (v->t[k] > (1 << 24) || v->t[k] < -(1 << 24)) view_small = 0;
+    view_tiny = v->h > 0 && v->h < 1024 && abs(v->left) < 900 && abs(v->right) < 900 && abs(v->top) < 900 && abs(v->bottom) < 900;
+    for (int k = 0; k < 9; k++) if (v->r[k] >= (1 << 13) || v->r[k] <= -(1 << 13)) view_tiny = 0;
+    for (int k = 0; k < 3; k++) if (v->t[k] > (1 << 19) || v->t[k] < -(1 << 19)) view_tiny = 0;
+#endif
     return v->h > 0;
 }
 
@@ -778,7 +976,15 @@ static void wide_parts(CPU *c) {
     int32_t n = (int32_t)MEM_R32(tmd + 8u);
     if (n <= 0 || n > 4096) return;
     uint32_t points = c->r[16] - 8u * (uint32_t)n;             /* s0 walked past the objects' points (as in edge_fill) */
+#ifdef __3DS__
+    if (g_3ds_gpuprof) g_3ds_ef_n = (uint32_t)n;
+    u64 gp4_t0 = g_3ds_gpuprof ? svcGetSystemTick() : 0;
+#endif
     uint32_t hash = area_hash_of(table, points, n);
+#ifdef __3DS__
+    g_wide_hash = hash; g_wide_hash_set = 1;   /* edge_fill_run reuses it instead of hashing again */
+    if (g_3ds_gpuprof) { g_3ds_ef_t_hash += svcGetSystemTick() - gp4_t0; g_3ds_ef_nhash++; }
+#endif
     if (hash != part_hash || n != part_n) { part_boxes(table, n); part_hash = hash; part_n = n; }
 
     int16_t nrm[4][3];
@@ -787,8 +993,14 @@ static void wide_parts(CPU *c) {
     for (int a = 0; a < 3; a++) cam[a] = (int32_t)MEM_R32(CAMERA + 4u * (uint32_t)a);
 
     int todo[4096], ntodo = 0;
+#ifdef __3DS__
+    u64 gp4_tp = g_3ds_gpuprof ? svcGetSystemTick() : 0;
+#endif
     for (int i = 0; i < n; i++)                                /* the part's box is not wholly outside a plane */
         if (part_box[i].h[0] >= 0 && box_in_planes(nrm, cam, part_box[i].c, part_box[i].h)) todo[ntodo++] = i;
+#ifdef __3DS__
+    if (g_3ds_gpuprof) { g_3ds_ef_t_planes += svcGetSystemTick() - gp4_tp; g_3ds_ef_ntodo = (uint32_t)ntodo; }
+#endif
     if (!ntodo) return;
 
     static uint8_t *gte_keep;
@@ -805,17 +1017,43 @@ static void wide_parts(CPU *c) {
     g_cycle_scale = 0;
     int drawn = 0, npart = 0;
     View view;
+#ifdef __3DS__
+    u64 gp4_tr = g_3ds_gpuprof ? svcGetSystemTick() : 0;
+#endif
     if (!read_view(&view)) { g_cycle_scale = scale; return; }
+#ifdef __3DS__
+    if (g_3ds_gpuprof) g_3ds_ef_t_rv += svcGetSystemTick() - gp4_tr;
+#endif
     int cut = 0;
+#ifdef __3DS__
+    u64 gp4_tt = g_3ds_gpuprof ? svcGetSystemTick() : 0;
+#endif
     for (int q = 0; q < ntodo; q++) {
         int i = todo[q];
+#ifdef __3DS__
+        /* PERF19: no polygon of the part can be in view: neither the game's test nor theirs are needed
+         * (the last part's test is run all the same: it leaves the stack below as every one would) */
+        if (q < ntodo - 1 && none_in_view(&view, part_box[i].c, part_box[i].h)) continue;
+#endif
         c->r[29] = sp - 0x80;
         c->r[4] = points + 8u * (uint32_t)i;                   /* the game's own test of the part's point: drawn already if it passes */
-        call_addr(c, PART_SEEN);
+#ifdef __3DS__
+        g_3ds_ef_seen++;
+        {
+            u64 gp4_ts = g_3ds_gpuprof ? svcGetSystemTick() : 0;
+#endif
+            call_addr(c, PART_SEEN);
+#ifdef __3DS__
+            if (g_3ds_gpuprof) g_3ds_ef_t_seen += svcGetSystemTick() - gp4_ts;
+        }
+#endif
         if (c->r[2]) continue;
         uint32_t from = table + 28u * (uint32_t)i, verts = table + MEM_R32(from), poff = MEM_R32(from + 16);
         int32_t np = (int32_t)MEM_R32(from + 20), did = 0;
         for (int j = 0; j < np; j++) {                         /* only the polygons that can be in view */
+#ifdef __3DS__
+            g_3ds_ef_pc++;
+#endif
             int vo[4], size = packet(MEM_R32(table + poff), vo), lo3[3] = {99999, 99999, 99999}, hi3[3] = {-99999, -99999, -99999};
             if (!size) break;
             for (int k = 0; k < 4 && vo[k] >= 0; k++) {
@@ -841,7 +1079,13 @@ static void wide_parts(CPU *c) {
         }
         npart += did;
     }
+#ifdef __3DS__
+    if (g_3ds_gpuprof) g_3ds_ef_t_todo += svcGetSystemTick() - gp4_tt;
+#endif
     g_cycle_scale = scale;
+#ifdef __3DS__
+    if (g_3ds_gpuprof) g_3ds_ef_wdrawn += (uint32_t)drawn;
+#endif
     if (getenv("EF_DEBUG_PARTS")) LOGI("wide parts: %d of %d parts in the planes by box, %d polygons of %d parts drawn that the game dropped, buffer %u of %u, %d left out for want of room", ntodo, n, drawn, npart, MEM_R32(set + 280) - MEM_R32(set + 292), limit - MEM_R32(set + 292), cut);
     for (int k = 0; k < 7; k++) MEM_W32(obj + 4u * k, keep[k]);
     MEM_W16(gp + GP_POLYS, polys_drawn);
@@ -851,8 +1095,27 @@ static void wide_parts(CPU *c) {
     c->lo = lo;
 }
 
+#ifdef __3DS__
+static void edge_fill_run(CPU *c);
 void edge_fill(CPU *c) {
+    u64 t0 = svcGetSystemTick();
+    g_3ds_ef_active = 1;
+    edge_fill_run(c);
+    g_3ds_ef_active = 0;
+    g_3ds_edge_ticks += svcGetSystemTick() - t0;
+}
+static void edge_fill_run(CPU *c) {
+#else
+void edge_fill(CPU *c) {
+#endif
+#ifdef __3DS__
+    u64 gp4_t0 = g_3ds_gpuprof ? svcGetSystemTick() : 0;
+    g_wide_hash_set = 0;   /* wide_parts sets it if it hashes the area this frame */
+#endif
     wide_parts(c);
+#ifdef __3DS__
+    if (g_3ds_gpuprof) g_3ds_ef_t_parts += svcGetSystemTick() - gp4_t0;
+#endif
     const char *dir = export_dir();
     int fill = g_cfg.edgefill && g_cfg.ws_w, authored = g_cfg.mapext && g_cfg.ws_w;
     if (getenv("EF_DEBUG_EXT")) { static int last = -1; int st = g_view2_run ? 1 : !outdoor((int16_t)MEM_R16(AREA_KIND)) ? 2 : 0; if (st != last) { last = st; LOGI("edge_fill: state %d (1 second view, 2 not outdoor, 0 runs), area kind %d", st, (int16_t)MEM_R16(AREA_KIND)); } }
@@ -862,16 +1125,40 @@ void edge_fill(CPU *c) {
     if (n <= 0 || n > 4096) return;
     uint32_t points = c->r[16] - 8u * (uint32_t)n;           /* s0 walked past the objects' points */
 
+#ifdef __3DS__
+    gp4_t0 = g_3ds_gpuprof ? svcGetSystemTick() : 0;
+#endif
+#ifdef __3DS__
+    /* the same hash wide_parts computed this frame (same TMD, same points, same frame): the second
+     * area_hash_of -- ~2700 RAM reads per call -- was pure repetition */
+    uint32_t hash;
+    int hashed_now = !g_wide_hash_set;
+    if (g_wide_hash_set) { hash = g_wide_hash; g_wide_hash_set = 0; }
+    else hash = area_hash_of(table, points, n);
+#else
     uint32_t hash = area_hash_of(table, points, n);
+    int hashed_now = 1;
+#endif
+#ifdef __3DS__
+    if (g_3ds_gpuprof && hashed_now) { g_3ds_ef_t_hash += svcGetSystemTick() - gp4_t0; g_3ds_ef_nhash++; }
+#endif
+    (void)hashed_now;
     if (dir && export_due(hash)) area_export(dir, table, points, n, hash, (int16_t)MEM_R16(AREA_KIND));
     const Ext *authored_ext = authored ? ext_for(hash, table, points, n, (int16_t)MEM_R16(AREA_KIND)) : NULL;
     if (getenv("EF_DEBUG_EXT")) { static uint32_t last; if (hash != last) { last = hash; LOGI("edge_fill: area %08x kind %d, %d objects, %s", hash, (int16_t)MEM_R16(AREA_KIND), n, authored_ext ? "extension" : "no extension"); } }
     if (!fill && !authored_ext) return;
 
+#ifdef __3DS__
+    u64 gp4_sel0 = g_3ds_gpuprof ? svcGetSystemTick() : 0;
+#define EF_SEL_END() do { if (g_3ds_gpuprof) g_3ds_ef_t_sel += svcGetSystemTick() - gp4_sel0; } while (0)
+#else
+#define EF_SEL_END() ((void)0)
+#endif
     View v;
-    if (!read_view(&v)) return;
-    if (authored_ext) { ext_draw(c, authored_ext, &v, table); return; }       /* the authored ground, instead of the copies */
-    if (hash != area_hash || n != area_n) { build(table, points, n); area_hash = hash; area_n = n; }
+    if (!read_view(&v)) { EF_SEL_END(); return; }
+    if (authored_ext) { EF_SEL_END(); ext_draw(c, authored_ext, &v, table); return; }       /* the authored ground, instead of the copies */
+    int area_changed = hash != area_hash || n != area_n;
+    if (area_changed) { build(table, points, n); area_hash = hash; area_n = n; }
 
     /* the camera's place in the area: view = t + R p, so p = -R^T t */
     int cam[3];
@@ -883,44 +1170,52 @@ void edge_fill(CPU *c) {
     int farm = (int16_t)MEM_R16(AREA_KIND) == FARM_KIND;
     const char *eo = getenv("EF_OVERLAP"), *es = getenv("EF_SLACK");
     int overlap = eo ? atoi(eo) : farm ? FARM_OVERLAP : OVERLAP, slack_pct = es ? atoi(es) : farm ? 100 : 0;
+    static int edge_overlap;
+    if (area_changed || overlap != edge_overlap) {
+        build_edge_columns(overlap);
+        edge_overlap = overlap;
+    }
     /* the copies that can be seen, one per spot */
     static Copy copies[MAX_COPIES];
     static uint32_t spots[SPOTS];
     int ncopies = 0;
     memset(spots, 0, sizeof spots);
-    for (int k = 0; k < ncols; k++) {
+#ifdef __3DS__
+    u64 gp4_tsl = g_3ds_gpuprof ? svcGetSystemTick() : 0;
+#endif
+    for (int k = 0; k < ncols && ncopies < MAX_COPIES; k++) {
         const Column *col = &cols[k];
-        if (!col->count) continue;
-        int ex = find_col(col->x + CELL, col->z) < 0 ? 1 : find_col(col->x - CELL, col->z) < 0 ? -1 : 0;
-        int ez = find_col(col->x, col->z + CELL) < 0 ? 1 : find_col(col->x, col->z - CELL) < 0 ? -1 : 0;
-        int sx = col->x1 - col->x0, sz = col->z1 - col->z0;
-        if ((!ex && !ez) || sx < 200 || sz < 200) continue;
-        if (abs(sx - CELL) <= 200) sx = CELL;               /* a whole cell: the copies on the grid, no seams */
-        if (abs(sz - CELL) <= 200) sz = CELL;
-        for (int a = 0; a <= REACH; a++)
-            for (int b = 0; b <= REACH; b++) {
-                if ((!a && !b) || (a && !ex) || (b && !ez) || ncopies >= MAX_COPIES) continue;
-                int dx = ex * a * (sx - overlap), dz = ez * b * (sz - overlap), dy = (a * ex * col->rise_x * (sx - overlap) / sx) + (b * ez * col->rise_z * (sz - overlap) / sz);
-                /* the camera outside the edge a copy meets sees the edge's cliff (undrawn) if the copy is lower:
-                 * raise it; the camera inside sees the copy's own cliff if it is higher: lower it. Once per
-                 * axis it is shifted along, so that copies next to each other keep meeting */
-                if (a) dy += (cam[0] - (ex > 0 ? col->x1 : col->x0)) * ex > 0 ? -(col->slack_x * slack_pct / 100) : (col->slack_x * slack_pct / 100);
-                if (b) dy += (cam[2] - (ez > 0 ? col->z1 : col->z0)) * ez > 0 ? -(col->slack_z * slack_pct / 100) : (col->slack_z * slack_pct / 100);
-                if (abs(dy) > DY_MAX) continue;
-                int x0 = col->x0 + dx, x1 = col->x1 + dx, z0 = col->z0 + dz, z1 = col->z1 + dz;
-                if (covered(x0, x1, z0, z1)) continue;
-                int depth = in_view(&v, x0, x1, col->y0 + dy, col->y1 + dy, z0, z1);
-                if (depth < 0) continue;
-                /* the spot of the grid it covers (its middle), once */
-                int gx = floor_div((x0 + x1) / 2, CELL), gz = floor_div((z0 + z1) / 2, CELL);
-                uint32_t key = ((uint32_t)(gx & 0xFFFF) << 16 | (uint32_t)(gz & 0xFFFF)) + 1u, slot = (key * 2654435761u) % SPOTS;
-                while (spots[slot] && spots[slot] != key) slot = (slot + 1) % SPOTS;
-                if (spots[slot]) continue;
-                spots[slot] = key;
-                copies[ncopies].col = k; copies[ncopies].dx = dx; copies[ncopies].dy = dy; copies[ncopies].dz = dz; copies[ncopies].depth = depth;
-                ncopies++;
-            }
+        int ex = edge_cols[k].ex, ez = edge_cols[k].ez;
+        int sx = edge_cols[k].sx, sz = edge_cols[k].sz;
+        for (uint64_t mask = edge_cols[k].uncovered; mask && ncopies < MAX_COPIES; mask &= mask - 1) {
+#ifdef __3DS__
+            g_3ds_ef_sel_iter++;
+#endif
+            unsigned index = __builtin_ctzll(mask);
+            int a = index / (REACH + 1), b = index % (REACH + 1);
+            int dx = ex * a * (sx - overlap), dz = ez * b * (sz - overlap), dy = (a * ex * col->rise_x * (sx - overlap) / sx) + (b * ez * col->rise_z * (sz - overlap) / sz);
+            /* the camera outside the edge a copy meets sees the edge's cliff (undrawn) if the copy is lower:
+             * raise it; the camera inside sees the copy's own cliff if it is higher: lower it. Once per
+             * axis it is shifted along, so that copies next to each other keep meeting */
+            if (a) dy += (cam[0] - (ex > 0 ? col->x1 : col->x0)) * ex > 0 ? -(col->slack_x * slack_pct / 100) : (col->slack_x * slack_pct / 100);
+            if (b) dy += (cam[2] - (ez > 0 ? col->z1 : col->z0)) * ez > 0 ? -(col->slack_z * slack_pct / 100) : (col->slack_z * slack_pct / 100);
+            if (abs(dy) > DY_MAX) continue;
+            int x0 = col->x0 + dx, x1 = col->x1 + dx, z0 = col->z0 + dz, z1 = col->z1 + dz;
+            int depth = in_view(&v, x0, x1, col->y0 + dy, col->y1 + dy, z0, z1);
+            if (depth < 0) continue;
+            /* the spot of the grid it covers (its middle), once */
+            int gx = floor_div((x0 + x1) / 2, CELL), gz = floor_div((z0 + z1) / 2, CELL);
+            uint32_t key = ((uint32_t)(gx & 0xFFFF) << 16 | (uint32_t)(gz & 0xFFFF)) + 1u, slot = (key * 2654435761u) % SPOTS;
+            while (spots[slot] && spots[slot] != key) slot = (slot + 1) % SPOTS;
+            if (spots[slot]) continue;
+            spots[slot] = key;
+            copies[ncopies].col = k; copies[ncopies].dx = dx; copies[ncopies].dy = dy; copies[ncopies].dz = dz; copies[ncopies].depth = depth;
+            ncopies++;
+        }
     }
+#ifdef __3DS__
+    if (g_3ds_gpuprof) g_3ds_ef_t_selloop += svcGetSystemTick() - gp4_tsl;
+#endif
     { const char *e = getenv("EF_DEBUG"); FILE *dbg = e ? fopen(e, "w") : NULL; if (dbg) {
         fprintf(dbg, "EFDBG area %d n=%d ncols=%d ncopies=%d view l%d r%d t%d b%d h%d t=%d,%d,%d\n", (int16_t)MEM_R16(AREA_KIND), n, ncols, ncopies, v.left, v.right, v.top, v.bottom, v.h, v.t[0], v.t[1], v.t[2]);
         fprintf(dbg, "R %d %d %d %d %d %d %d %d %d\n", v.r[0], v.r[1], v.r[2], v.r[3], v.r[4], v.r[5], v.r[6], v.r[7], v.r[8]);
@@ -936,13 +1231,16 @@ void edge_fill(CPU *c) {
             fprintf(dbg, "\n"); }
         fclose(dbg);
     } }
-    if (!ncopies) return;
+    if (!ncopies) { EF_SEL_END(); return; }
+#ifdef __3DS__
+    if (g_3ds_gpuprof) g_3ds_ef_ncopies = (uint32_t)ncopies;
+#endif
     qsort(copies, (size_t)ncopies, sizeof copies[0], by_depth);
 
     /* draw them, nearest first, while the primitive buffer has room */
     static uint8_t *gte_keep;
     if (!gte_keep) gte_keep = malloc(gte_state_size());
-    if (!gte_keep) return;
+    if (!gte_keep) { EF_SEL_END(); return; }
     gte_save_state(gte_keep);
     uint32_t regs[32], hi = c->hi, lo = c->lo, scale = g_cycle_scale, gp = c->r[28];
     uint16_t polys_drawn = MEM_R16(gp + GP_POLYS);
@@ -951,6 +1249,10 @@ void edge_fill(CPU *c) {
     for (int k = 0; k < 7; k++) keep[k] = MEM_R32(obj + 4u * k);
     uint32_t set = MEM_R32(DRAW_SET), limit = MEM_R32(set + 292) + PRIM_ROOM - PRIM_KEEP;
     g_cycle_scale = 0;
+    EF_SEL_END();
+#ifdef __3DS__
+    u64 gp4_draw0 = g_3ds_gpuprof ? svcGetSystemTick() : 0;
+#endif
     for (int i = 0, full = 0; i < ncopies && !full; i++) {
         const Column *col = &cols[copies[i].col];
         int64_t dx = copies[i].dx, dy = copies[i].dy, dz = copies[i].dz;
@@ -958,8 +1260,18 @@ void edge_fill(CPU *c) {
         gte_write_ctrl(6, (uint32_t)(v.t[1] + (int32_t)((v.r[3] * dx + v.r[4] * dy + v.r[5] * dz) >> 12)));
         gte_write_ctrl(7, (uint32_t)(v.t[2] + (int32_t)((v.r[6] * dx + v.r[7] * dy + v.r[8] * dz) >> 12)));
         for (int j = 0; j < col->count; j++) {
-            if (MEM_R32(set + 280) + 64u > limit) { full = 1; break; }
+            if (MEM_R32(set + 280) + 64u > limit) {
+                full = 1;
+#ifdef __3DS__
+                g_3ds_ef_cfull++;   /* the loop stopped on the buffer's room: which copies get cut
+                                     * depends on the buffer's occupancy, so this must stay ahead */
+#endif
+                break;
+            }
             uint32_t from = table + 28u * polys[col->first + j].part;
+#ifdef __3DS__
+            if (g_3ds_gpuprof) { g_3ds_ef_cpol++; g_3ds_ef_cdrawn++; }
+#endif
             for (int k = 0; k < 7; k++) MEM_W32(obj + 4u * k, MEM_R32(from + 4u * k));
             MEM_W32(obj + 16, polys[col->first + j].off);    /* its one polygon */
             MEM_W32(obj + 20, 1);
@@ -968,6 +1280,9 @@ void edge_fill(CPU *c) {
             call_addr(c, PART_DRAW);
         }
     }
+#ifdef __3DS__
+    if (g_3ds_gpuprof) g_3ds_ef_t_draw += svcGetSystemTick() - gp4_draw0;
+#endif
     g_cycle_scale = scale;
     for (int k = 0; k < 7; k++) MEM_W32(obj + 4u * k, keep[k]);
     MEM_W16(gp + GP_POLYS, polys_drawn);

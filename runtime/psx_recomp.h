@@ -285,9 +285,12 @@ void stamina_glyph_others(int on);               /* fixes.c: the port's own lett
 void birthday_marks(CPU *c);                     /* friends.c: birthdays on the calendar */
 void birthday_text_asked(CPU *c);
 void birthday_text_loaded(void);
+void gift_liked(void);                                  /* friends.c: a gift was judged (the 3DS learns tastes) */
+uint32_t gift_sprite(uint32_t like, int today, uint32_t sprite, int item);
 void hud_fade_anchor(int x, int y, int kind);     /* fixes.c: the clock see-through over the farmer */
 void hud_fade(CPU *c, uint32_t flag);
 void clock_begin(CPU *c);
+extern int g_hide_clock;                          /* fixes.c: the clock isn't drawn */
 void clock_window(CPU *c);
 void clock_window_done(CPU *c);
 extern int g_clock_draw;                          /* fixes.c: the clock routine is building */
@@ -378,6 +381,7 @@ uint32_t bag_stack_full(CPU *c, uint32_t last);        /* piles in the rucksack 
 uint32_t bag_stack_put(CPU *c, uint32_t places);
 void bag_stack_take(CPU *c);
 int bag_stack_move(CPU *c);
+void bag_stack_pictures(void);                          /* the carried pictures as many as the places again */
 uint32_t bag_stack_menu_number(uint32_t kind, uint32_t e);
 int bag_stack_window(CPU *c);
 uint32_t bag_stack_window_number(uint32_t kind, uint32_t e);
@@ -459,7 +463,40 @@ int p2_trade_kind(CPU *c);
 int p2_bump(CPU *c);
 uint32_t p2_x_target(uint32_t kind);
 void trace_func(CPU *c, uint32_t addr);
+void sio_poll_skip(CPU *c, uint32_t addr, uint32_t mask, uint32_t turn);   /* sio.c (PERF8) */
+void timer2_wait_skip(CPU *c);   /* sched.c (PERF9) */
+#if defined(__3DS__) || defined(HM_ACK_TEST)
+void timer2_ack_skip(CPU *c);    /* sched.c (PERF19) */
+#define ACK_SKIP(c) timer2_ack_skip(c)
+#else
+#define ACK_SKIP(c) ((void)0)
+#endif
+/* PERF19: at the top of each of 8001C37C's loops (one a kind of polygon, hdr its header): the
+ * polygons of that kind that fit before the next event, done natively (gte.c model_run) */
+#if defined(__3DS__) || defined(HM_MODEL_TEST)
+void model_run(CPU *c, int kind);
+#define MODEL_RUN(kind, hdr) do { \
+    if ((int32_t)c->r[22] > 0 && (MEM_R32(c->r[18]) & 0xFDFF0000u) == (hdr)) model_run(c, kind); \
+} while (0)
+#else
+#define MODEL_RUN(kind, hdr) ((void)0)
+#endif
 
+#ifdef __3DS__
+/* Idle-skip the PS1 VSync busy-wait loop (0x80032CFC): instead of burning ~35,000 empty
+ * ARM11 iterations waiting for the next scheduled event, jump cycles directly to next_event. */
+#define EVCHK() do { \
+    if (UNLIKELY(c->cur_func == 0x80032CFCu && c->cycles < c->next_event)) \
+        c->cycles = c->next_event; \
+    if (UNLIKELY(c->cycles >= c->next_event)) events_run(c); \
+} while (0)
+#define FUNC_ENTER(a) do { \
+    c->cur_func = (a); \
+    if (UNLIKELY(g_trace_calls)) trace_func(c, (a)); \
+    if (UNLIKELY(c->cycles >= c->next_event)) events_run(c); \
+} while (0)
+#else
 #define EVCHK() do { if (UNLIKELY(c->cycles >= c->next_event)) events_run(c); } while (0)
 #define FUNC_ENTER(a) do { c->cur_func = (a); if (UNLIKELY(g_trace_calls)) trace_func(c, (a)); EVCHK(); } while (0)
+#endif
 #define RETURN_CHECK(a) ((void)0)

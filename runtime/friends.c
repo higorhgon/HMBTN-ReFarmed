@@ -26,6 +26,7 @@
 #include "psx_recomp.h"
 #include "gpu.h"
 #include "text_pt.h"
+#include "friends.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -572,8 +573,9 @@ uint32_t friend_page(CPU *c, uint32_t routine) {
 #define MARK_DX 19                  /* the heart from the day's cell */
 #define MARK_DY (-5)
 
-static const char *const sprite_names[] = { "Chef", "Nappy", "Hoggy", "Timid", "Aqua", "Bold", "Staid" };
-static const char *const sprite_names_ja[] = { "シェフネン", "ナッピー", "グリーディ", "ティミット", "アクア", "ボルドー", "チョッカク" };
+/* in the order of their records, which is that of the names in the program (800543B2) */
+static const char *const sprite_names[] = { "Chef", "Nappy", "Timid", "Hoggy", "Staid", "Bold", "Aqua" };
+static const char *const sprite_names_ja[] = { "シェフネン", "ナッピー", "ティミット", "グリーディ", "チョッカク", "ボルドー", "アクア" };
 
 /* who has a birthday on day d (0-29) of season s: their names, at most max */
 static int born_on(int s, int d, const char **names, int max) {
@@ -674,4 +676,54 @@ void birthday_text_loaded(void) {
         at = put_bday(at, line);
     }
     MEM_W16(SHOWN_TEXT + at * 2, 0xFFFF);
+}
+
+/* The town's people read by the 3DS bottom screen's AGENDA tab (runtime/friends.h): the rules
+ * above are the game's, only the reading is new. */
+int friends_count(void) { return PEOPLE_N; }
+
+const char *friends_name(int i) {
+    return i >= 0 && i < PEOPLE_N ? name_of(i) : "";
+}
+
+int friends_is_girl(int i) { return i >= 0 && i < GIRLS; }
+
+int friends_hearts(int i) {
+    int hearts = 0;
+    uint32_t pal, rgb;
+    if (i < 0 || i >= PEOPLE_N) return 0;
+    hearts_of(i, &hearts, &pal, &rgb);
+    return hearts;
+}
+
+int friends_love_colour(int i) {
+    if (i < 0 || i >= GIRLS) return -1;
+    uint32_t rec = PEOPLE + people[i].id * PERSON_SIZE;
+    return love_colour(MEM_R16(rec + 4));
+}
+
+int friends_points(int i) {
+    return i >= 0 && i < PEOPLE_N ? points_of(i) : 0;
+}
+
+int friends_talked_today(int i) {
+    if (i < 0 || i >= PEOPLE_N) return 0;
+    uint32_t rec = PEOPLE + people[i].id * PERSON_SIZE;
+    return (MEM_R16(rec + 30) & 0x400u) ? 1 : 0;
+}
+
+int friends_gift_today(int i) {
+    if (i < 0 || i >= PEOPLE_N) return 0;
+    uint32_t rec = PEOPLE + people[i].id * PERSON_SIZE;
+    return (MEM_R16(rec + 30) & 0x200u) ? 1 : 0;
+}
+
+/* A gift was just judged (tools/recomp.py's GF_FARM hooks): a villager's talk script has stored how
+ * much they like the item in hand (800E8CE4), or a Harvest Sprite was given one (8010DF10: v1 what
+ * they think, s0 one was given today, s1 the sprite, s4 the item). Nothing is changed here: the
+ * 3DS bottom screen wraps these to learn the tastes (runtime/3ds/tastes.c, from Nerqs). */
+void gift_liked(void) {}
+uint32_t gift_sprite(uint32_t like, int today, uint32_t sprite, int item) {
+    (void)today; (void)sprite; (void)item;
+    return like;
 }
