@@ -97,6 +97,7 @@ typedef struct {
     uint32_t pl_words[2];
     float pl_x, pl_y;
     uint32_t pl_col;
+    uint8_t mask_set;               /* PERF20b: E6h bit 0: what is written gets the mask bit */
 } Gp0State;
 
 /* PS1 Texpage + CLUT cache entry */
@@ -129,6 +130,7 @@ typedef struct {
 static bool g_c3d_inited = false;
 static C3D_RenderTarget *g_top_target = NULL;
 static C3D_RenderTarget *g_bot_target = NULL;
+static volatile int t3_held;
 static volatile int t3_target;          /* PERF20: the top screen's third buffer (t3_*, below) */
 static const void *t3_front;
 
@@ -870,9 +872,9 @@ static int rep_handle_slot(int handle) {
     return rep_cache_get(h->key, h->w, h->h, h->px, h->a, h->pc, h->c8);
 }
 
-/* The menu wallpaper captured while recording, set when the frame is handed over (prepare_frame) */
-static uint32_t g_bg_pending[128 * 128];
-static int g_bg_pending_w, g_bg_pending_h;
+/* (PERF20b: the menu wallpaper's tile is not captured any more. Nothing drew it since the pages have
+ * their own ground, and the frame it was first seen in, a new game's first text box, wrote it to the
+ * SD card (menu_bg.bin) from the GPU worker: the picture stood still for 8 s on the console.) */
 
 /* ------------------------------------------------------------------ slot recording */
 static CmdSlot *active_slot_for_y(int y) {
@@ -1180,40 +1182,6 @@ static void record_rect(Gp0State *st, const uint32_t *p, const VkXform *xf, int 
     uint16_t clut_x = (uint16_t)((clut & 0x3Fu) << 4);
     uint16_t clut_y = (uint16_t)((clut >> 6) & 0x1FFu);
 
-    /* Capture the game's tiled menu wallpaper (e.g. Memory Card / Diary checkerboard pattern)
-     * directly from VRAM on first sight for the 3DS bottom-screen background (no shipped assets).
-     * Only from the game's frame: the replay records the same tile into the interp slot. */
-    if (g_cur_target == 0 && tex && g_menu_tile > 0 && !second_screen_3ds_has_bg_tile() && !g_bg_pending_w &&
-        w >= 32 && h >= 32 && w <= 128 && h <= 128 && !abe) {
-        uint32_t *tile_rgba = g_bg_pending;
-        const uint16_t *vram = gpu_vram();
-        const uint16_t *crow = vram + ((clut_y & 511) << 10);
-        for (int ty = 0; ty < h; ty++) {
-            const uint16_t *srow = vram + (((st->tp_y + ((vv + ty) & 255)) & 511) << 10);
-            for (int tx = 0; tx < w; tx++) {
-                uint32_t px_u = (u + tx) & 255;
-                uint16_t p15 = 0;
-                if (st->tex_mode == 0) {
-                    uint16_t word = srow[(st->tp_x + (px_u >> 2)) & 1023];
-                    uint32_t idx4 = (word >> ((px_u & 3) * 4)) & 0xF;
-                    p15 = crow[(clut_x + idx4) & 1023];
-                } else if (st->tex_mode == 1) {
-                    uint16_t word = srow[(st->tp_x + (px_u >> 1)) & 1023];
-                    uint32_t idx8 = (px_u & 1) ? (word >> 8) : (word & 0xFF);
-                    p15 = crow[(clut_x + idx8) & 1023];
-                } else {
-                    p15 = srow[(st->tp_x + px_u) & 1023];
-                }
-                uint8_t r = (uint8_t)((p15 & 31) * 255 / 31);
-                uint8_t g = (uint8_t)(((p15 >> 5) & 31) * 255 / 31);
-                uint8_t b = (uint8_t)(((p15 >> 10) & 31) * 255 / 31);
-                tile_rgba[ty * w + tx] = ((uint32_t)r << 24) | ((uint32_t)g << 16) | ((uint32_t)b << 8) | 0xFFu;
-            }
-        }
-        g_bg_pending_w = w;
-        g_bg_pending_h = h;
-    }
-
     int count = nxf > 0 ? nxf : 1;
     /* (in 4:3 nothing tags the tiles: the memory card wallpaper's 24x24 tile, by its texture page) */
     int card_tile = g_cur_target == 0 && (g_c3d_menu_rect ||
@@ -1383,6 +1351,9 @@ static void record_env(Gp0State *st, uint32_t w) {
             st->offx = sext11(w);
             st->offy = sext11(w >> 11);
             break;
+        case 0xE6:
+            st->mask_set = w & 1u;
+            break;
         default:
             break;
     }
@@ -1402,6 +1373,7 @@ int vkr_init(int scale, int ssaa) {
     return 1;
 }
 
+extern unsigned g_c3d_vcopy_n;
 static void vkr_gp0_rec(const uint32_t *p, const VkXform *xf, int nxf, int edge, const VkRep *rep,
                         const float *prec);
 /* The frame report's rec= counter is measured with two svcGetSystemTick per GP0 command; on its
@@ -1421,7 +1393,7 @@ void vkr_gp0(const uint32_t *p, const VkXform *xf, int nxf, int edge, const VkRe
     }
     vkr_gp0_rec(p, xf, nxf, edge, rep, prec);
 }
-static void vram_rows_written(int x, int y, int w, int h);
+static void vram_rows_written(int x, int y, int w, int h, int first_page);
 static void vkr_gp0_rec(const uint32_t *p, const VkXform *xf, int nxf, int edge, const VkRep *rep,
                         const float *prec) {
     Gp0State *st = &g_st[g_cur_target];
@@ -1433,13 +1405,15 @@ static void vkr_gp0_rec(const uint32_t *p, const VkXform *xf, int nxf, int edge,
                 record_fill(p);
                 if (g_cur_target == 0)      /* PERF5: its VRAM rows, for the texture pieces */
                     vram_rows_written((int)(p[1] & 0x3F0u), (int)((p[1] >> 16) & 0x1FFu),
-                                      (int)(((p[2] & 0x3FFu) + 15) & ~15u), (int)((p[2] >> 16) & 0x1FFu));
+                                      (int)(((p[2] & 0x3FFu) + 15) & ~15u), (int)((p[2] >> 16) & 0x1FFu), 10);
             }
             break;
         case 4:                             /* VRAM to VRAM copy: PERF5, its rows (as the fill's) */
-            if (g_cur_target == 0) {
+            /* (two pixels onto themselves: the game only waits for the GPU with it, every frame) */
+            if (g_cur_target == 0 && ((p[1] ^ p[2]) & 0x01FF03FFu || st->mask_set)) {
                 int w = (int)(p[3] & 0x3FFu), h = (int)((p[3] >> 16) & 0x1FFu);
-                vram_rows_written((int)(p[2] & 0x3FFu), (int)((p[2] >> 16) & 0x1FFu), w ? w : 1024, h ? h : 512);
+                vram_rows_written((int)(p[2] & 0x3FFu), (int)((p[2] >> 16) & 0x1FFu), w ? w : 1024, h ? h : 512, 0);
+                g_c3d_vcopy_n++;
             }
             break;
         case 1:
@@ -1493,10 +1467,14 @@ void vkr_polyline(uint32_t w) {
 
 /* PERF5: a fill or a VRAM copy wrote these rows: the texture cache converts only the 32x32 pieces
  * whose rows were written since (tex_cache_get), so the rows a fill or a copy wrote are noted as
- * an upload's are -- but not the page's generation: as before, a fill or copy alone makes no
- * texture convert again; when one does (an upload, a new palette), it takes these rows too, as the
- * whole conversion of before took them. */
-static void vram_rows_written(int x, int y, int w, int h) {
+ * an upload's are.
+ * PERF20b: and the pages' generation too, from the page column first_page on. Until now a copy alone
+ * made no texture convert again, and the game moves its water with nothing else: each frame it copies
+ * the river's, the waterfall's and the sea's image onto itself a few rows on. They stood still on the
+ * 3DS from the port's first build. (A fill: only right of the frame buffers, x >= 640, where the
+ * textures are; the game clears the others each frame and nothing is drawn with them.) */
+unsigned g_c3d_vcopy_n;                 /* (log, vcp=: copies inside VRAM) */
+static void vram_rows_written(int x, int y, int w, int h, int first_page) {
     if (w <= 0 || h <= 0) return;
     int x0 = x & 1023, y0 = y & 511;
     int columns = ((x0 & 63) + w + 63) / 64;
@@ -1510,6 +1488,10 @@ static void vram_rows_written(int x, int y, int w, int h) {
     }
     for (int col = 0; col < columns; col++) {
         int c = ((x0 >> 6) + col) & 15;
+        if (c >= first_page) {
+            g_vram_page_gen[c][y0 >= 256] = g_vram_gen;
+            if ((y0 & 255) + h > 256) g_vram_page_gen[c][y0 < 256] = g_vram_gen;
+        }
         for (int i = 0; i < h && i < 512; i++)
             g_vram_clut_gen[(y0 + i) & 511][c] = g_vram_gen;
     }
@@ -1753,6 +1735,7 @@ void c3d_gpu_shutdown(void) {
     shaderProgramFree(&g_prog);
     DVLB_Free(g_dvlb);
     t3_target = -1;            /* PERF20: gfx's own two buffers again */
+    t3_held = -1;
     t3_front = NULL;
     if (!g_3ds_closing) {      /* (they wait for the chip, which the HOME menu may hold: the process's end frees them) */
         C2D_Fini();
@@ -1962,10 +1945,6 @@ static void prepare_frame(int wide_3d, int aspect_mode, int smooth_filter, int s
     if (!paused) {
         g_title_active = (g_3ds_title_ttl > 0);
         if (g_3ds_title_ttl > 0) g_3ds_title_ttl--;
-    }
-    if (g_bg_pending_w) {
-        second_screen_3ds_set_bg_tile(g_bg_pending, g_bg_pending_w, g_bg_pending_h);
-        g_bg_pending_w = g_bg_pending_h = 0;
     }
 
     CmdSlot *slot = g_use_interp_slot ? &g_slots[2] : &g_slots[g_present_slot];
@@ -2314,7 +2293,17 @@ static void bot_dump(gfxScreen_t scr, int n) {
  * third buffer, and a frame is copied to the one that is neither on the screen nor waiting to be
  * (waiting for the VBlank instead cost up to 5 ms a frame and some fps). libctru's gfx knows two: its
  * two calls that name a buffer (where citro3d copies to, what the GSP shows) are wrapped (Makefile).
- * hmbtn.ini [3ds] notear=0: two buffers, as before (log, tear=: frames copied while one waited). */
+ * hmbtn.ini [3ds] notear=0: two buffers, as before (log, tear=: frames copied while one waited).
+ *
+ * PERF20b: and each frame has its turn on the screen. After a late frame the game catches up, and the
+ * next one could be done before the VBlank the late one was waiting for: it took its place, and the
+ * late one was never seen (a small jump, two steps at once). Now it is held (t3_held) and presented
+ * from the VBlank that shows the one before. At most one is held; the drawing waits for a buffer only
+ * if all three are taken. Not while running fast (sync_draw 0): there the newest one is shown.
+ * hmbtn.ini [3ds] pace=0: as in PERF20. Log: drop= frames never seen, hold= frames held, rep=
+ * refreshes with no new frame, gap= the most refreshes one frame stayed on, bw= waits for a buffer. */
+int g_3ds_pace = 1;
+unsigned g_c3d_drop_n, g_c3d_hold_n, g_c3d_rep_n, g_c3d_gap_max, g_c3d_bufwait_n;
 int g_3ds_notear = 1;
 unsigned g_c3d_tear_n;
 static u8 *t3_fb[3];                    /* the top screen's buffers */
@@ -2326,16 +2315,63 @@ u8 *__wrap_gfxGetFramebuffer(gfxScreen_t scr, gfx3dSide_t side, u16 *w, u16 *h) 
     return scr == GFX_TOP && t3_target >= 0 ? t3_fb[t3_target] : fb;
 }
 bool __real_gspPresentBuffer(unsigned scr, unsigned swap, const void *a, const void *b, u32 stride, u32 mode);
+static LightLock t3_lock;               /* the GSP event thread presents, the presentation thread picks */
+static volatile int t3_held = -1;       /* done, to be presented at the next VBlank (-1: none) */
+static unsigned t3_swap[3];             /* gfx's swap flag for the frame in each buffer */
+static u32 t3_stride, t3_mode;
+static bool t3_waiting;                 /* the one presented last has not been seen on the screen yet */
+static unsigned t3_gap;
+static ThreadFunc t3_vb_cb;             /* citro3d's own VBlank callback */
+static void t3_show(int i) {            /* (t3_lock held) */
+    if (gspIsPresentPending(GSP_SCREEN_TOP)) g_c3d_drop_n++;    /* that one is never shown */
+    else t3_scan = t3_last;
+    t3_last = i;
+    t3_waiting = true;
+    __real_gspPresentBuffer(GSP_SCREEN_TOP, t3_swap[i], t3_fb[i], t3_fb[i], t3_stride, t3_mode);
+}
 bool __wrap_gspPresentBuffer(unsigned scr, unsigned swap, const void *a, const void *b, u32 stride, u32 mode) {
-    if (scr == GSP_SCREEN_TOP) {
-        if (t3_target < 0) t3_front = a;
-        else {
-            if (!gspIsPresentPending(GSP_SCREEN_TOP)) t3_scan = t3_last;    /* (else that one is never shown) */
-            t3_last = t3_target;
-            a = b = t3_fb[t3_target];
-        }
+    if (scr != GSP_SCREEN_TOP) return __real_gspPresentBuffer(scr, swap, a, b, stride, mode);
+    if (t3_target < 0) {
+        t3_front = a;
+        return __real_gspPresentBuffer(scr, swap, a, b, stride, mode);
     }
-    return __real_gspPresentBuffer(scr, swap, a, b, stride, mode);
+    LightLock_Lock(&t3_lock);
+    t3_stride = stride;
+    t3_mode = mode;
+    t3_swap[t3_target] = swap;
+    if (g_3ds_pace && g_pres.sync_draw && t3_held < 0 && gspIsPresentPending(GSP_SCREEN_TOP)) {
+        t3_held = t3_target;
+        g_c3d_hold_n++;
+    } else {
+        if (t3_held >= 0) { t3_held = -1; g_c3d_drop_n++; }
+        t3_show(t3_target);
+    }
+    LightLock_Unlock(&t3_lock);
+    return true;
+}
+/* (the GSP event thread, at each VBlank of the top screen) */
+static void t3_vblank(void *arg) {
+    if (t3_target >= 0) {
+        LightLock_Lock(&t3_lock);
+        if (!gspIsPresentPending(GSP_SCREEN_TOP)) {
+            if (t3_waiting) { t3_waiting = false; t3_gap = 1; }
+            else { g_c3d_rep_n++; t3_gap++; }
+            if (t3_gap > g_c3d_gap_max) g_c3d_gap_max = t3_gap;
+            t3_scan = t3_last;
+            if (t3_held >= 0) { int i = t3_held; t3_held = -1; t3_show(i); }
+        }
+        LightLock_Unlock(&t3_lock);
+    }
+    if (t3_vb_cb) t3_vb_cb(arg);
+}
+void __real_gspSetEventCallback(GSPGPU_Event id, ThreadFunc cb, void *data, bool one);
+void __wrap_gspSetEventCallback(GSPGPU_Event id, ThreadFunc cb, void *data, bool one) {
+    if (id == GSPGPU_EVENT_VBlank0 && cb && !one) {
+        if (!t3_vb_cb) LightLock_Init(&t3_lock);
+        t3_vb_cb = cb;
+        cb = t3_vblank;
+    }
+    __real_gspSetEventCallback(id, cb, data, one);
 }
 static void t3_start(void) {
     if (t3_target >= 0 || !g_3ds_notear) return;
@@ -2348,6 +2384,7 @@ static void t3_start(void) {
     t3_fb[0] = (u8 *)t3_front;
     t3_fb[1] = back;
     t3_scan = t3_last = 0;
+    t3_held = -1;
     t3_target = 1;
 }
 /* the buffer for the frame about to be handed to the GPU (the one before is done and presented) */
@@ -2355,10 +2392,16 @@ static void t3_pick(void) {
     bool pend = gspIsPresentPending(GSP_SCREEN_TOP);
     if (pend && g_pres.sync_draw) g_c3d_tear_n++;
     if (t3_target < 0) return;
-    if (!pend) t3_scan = t3_last;
+    /* one held besides the one on the screen and the one waiting: the next VBlank frees a buffer */
+    if (t3_held >= 0) g_c3d_bufwait_n++;
+    for (int n = 0; t3_held >= 0 && n < 100 && !g_3ds_closing; n++) svcSleepThread(500000);   /* (50 ms at most) */
+    LightLock_Lock(&t3_lock);
+    if (t3_held >= 0) { t3_held = -1; g_c3d_drop_n++; }     /* (never: no VBlank came) */
+    if (!gspIsPresentPending(GSP_SCREEN_TOP)) t3_scan = t3_last;
     int i = 0;
     while (i == t3_scan || i == t3_last) i++;
     t3_target = i;
+    LightLock_Unlock(&t3_lock);
 }
 
 static void render_frame(void) {

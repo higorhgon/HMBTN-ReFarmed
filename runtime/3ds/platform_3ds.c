@@ -37,6 +37,8 @@ extern uint64_t g_c3d_interp_ticks;
 extern uint64_t g_c3d_repwait_ticks;        /* PERF20 */
 extern unsigned g_c3d_repfinish;
 extern int g_3ds_notear;
+extern int g_3ds_pace;
+extern unsigned g_c3d_vcopy_n, g_c3d_drop_n, g_c3d_hold_n, g_c3d_rep_n, g_c3d_gap_max, g_c3d_bufwait_n;
 extern unsigned g_c3d_tear_n;
 extern uint64_t g_c3d_split_ticks, g_c3d_join_ticks;
 extern unsigned g_c3d_split_n;
@@ -280,6 +282,10 @@ bool platform_set_binding(const char *key, const char *val) {
     }
     if (!strcmp(key, "isplit")) {          /* PERF20: the in-between picture in two halves, one the GPU worker's */
         g_3ds_isplit = atoi(val);
+        return true;
+    }
+    if (!strcmp(key, "pace")) {            /* PERF20b: each frame has its turn on the top screen (0: the newest one) */
+        g_3ds_pace = atoi(val);
         return true;
     }
     if (!strcmp(key, "notear")) {          /* PERF20: the top screen's third buffer (0: two, as before) */
@@ -659,7 +665,7 @@ report:;
             LOGI("3ds: %.1f fps | cpu=%.2fms (gpu=%.2f rec=%.2f edge=%.2f spu=%.2f) pf=%.2fms "
                  "(interp=%.2f wait=%.2f prep=%.2f tex=%.2f) rt=%.2fms rti=%.2f | draws=%d verts=%d tex=%d rebuilt=%d"
                  " gpuw=%.2f gpuww=%.2f gpuwn=%u w1=%.2f w2=%.2f w3=%.2f w4=%.2f sndw=%.2f"
-                 " wblk=%.2f bl=%llu rw=%.2f rf=%u tear=%u sp=%u st=%.2f jw=%.2f",
+                 " wblk=%.2f bl=%llu rw=%.2f rf=%u tear=%u sp=%u st=%.2f jw=%.2f drop=%u hold=%u rep=%u gap=%u bw=%u vcp=%u",
                  fps, (float)cpu_acc * k, (float)g_3ds_gpulist_ticks * k, (float)g_c3d_rec_ticks * k,
                  (float)g_3ds_edge_ticks * k, (float)g_3ds_spu_ticks * k, (float)pf_acc * k, (float)in_acc * k,
                  (float)g_c3d_wait_ticks * k, (float)g_c3d_top_ticks * k, (float)g_c3d_tex_ticks * k,
@@ -672,8 +678,10 @@ report:;
                  (float)g_3ds_gpuw_wblk * k,
                  (unsigned long long)(g_3ds_gpuw_syncs ? g_3ds_gpuw_bl / g_3ds_gpuw_syncs : 0),
                  (float)g_c3d_repwait_ticks * k, g_c3d_repfinish, g_c3d_tear_n,
-                 g_c3d_split_n, (float)g_c3d_split_ticks * k, (float)g_c3d_join_ticks * k);
+                 g_c3d_split_n, (float)g_c3d_split_ticks * k, (float)g_c3d_join_ticks * k,
+                 g_c3d_drop_n, g_c3d_hold_n, g_c3d_rep_n, g_c3d_gap_max, g_c3d_bufwait_n, g_c3d_vcopy_n);
             g_c3d_tear_n = g_c3d_split_n = 0;
+            g_c3d_drop_n = g_c3d_hold_n = g_c3d_rep_n = g_c3d_gap_max = g_c3d_bufwait_n = g_c3d_vcopy_n = 0;
             tex_reb_div = g_c3d_tex_rebuilds;
             {
                 /* PERF5: the texture cache per 2 s window: misses, dirty re-uploads (part: only the

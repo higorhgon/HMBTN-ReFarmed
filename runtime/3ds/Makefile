@@ -67,7 +67,7 @@ WRAPPED     := quick_bag_filter cheats_tick C3D_UpdateUniforms birthday_text_loa
                gpu_write_gp0 gpu_write_gp1 gpu_read_data gpu_read_status gpu_vblank \
                gpu_dma_write gpu_dma_read \
                spu_write16 spu_read16 spu_run spu_dma_write spu_dma_read cdrom_audio_sample \
-               GSPGPU_FlushDataCache gfxGetFramebuffer gspPresentBuffer
+               GSPGPU_FlushDataCache gfxGetFramebuffer gspPresentBuffer gspSetEventCallback
 WRAPFLAGS   := $(foreach f,$(WRAPPED),-Wl,--wrap=$(f))
 LDFLAGS     =  -specs=3dsx.specs -g $(ARCH) -Wl,--gc-sections $(WRAPFLAGS) -Wl,-Map,$(notdir $*.map)
 
